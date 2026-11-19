@@ -1,0 +1,98 @@
+export type TokenType = "ARQUERO" | "ESPADACHIN";
+
+export type Mode = "select" | "height" | "tokens" | "units" | "ruler";
+
+export type Team = "blue" | "green";
+
+export type BattlePhase = "movement" | "attack";
+
+export interface TokenData {
+  id: string;
+  nameToken: string;
+  baseLife: number;
+  currentLife: number;
+  baseArmor: number;
+  currentArmor: number;
+  baseArmorDurability: number;
+  currentArmorDurability: number;
+  damage: number;
+  aim: number;
+  accuracy: number;
+  typeToken: TokenType;
+  nationId?: string;
+  nationEraId?: string;
+  isEditedInUnit: boolean;
+}
+
+export interface SavedUnitData {
+  id: string;
+  sizeX: number;
+  sizeY: number;
+  tokens: TokenData[];
+}
+
+export interface UnitData extends SavedUnitData {
+  team: Team;
+  layer: number;
+  originCellX: number;
+  originCellY: number;
+  morale: number;
+  initialTokenCount: number;
+  appliedMoraleLossThresholds: number[];
+  moraleRouted: boolean;
+  maxStamina: number;
+  currentStamina: number;
+  maxAmmo: number;
+  currentAmmo: number;
+}
+
+export interface NationData {
+  id: string;
+  name: string;
+  eras: NationEraData[];
+  icon?: string | null;
+  iconPath?: string | null;
+}
+
+export interface NationEraData {
+  id: string;
+  year: string;
+  flag: string | null;
+  flagPath?: string | null;
+}
+
+export type TeamNationSelection = {
+  nationId: string;
+  eraId: string;
+};
+
+export interface GridCell {
+  height: number;
+}
+
+export interface GridState {
+  width: number;
+  height: number;
+  cells: GridCell[][];
+}
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export interface TokenFormData {
+  nameToken: string;
+  baseLife: string;
+  currentLife: string;
+  baseArmor: string;
+  currentArmor: string;
+  baseArmorDurability: string;
+  currentArmorDurability: string;
+  damage: string;
+  aim: string;
+  accuracy: string;
+  typeToken: TokenType;
+  nationId: string;
+  nationEraId: string;
+}

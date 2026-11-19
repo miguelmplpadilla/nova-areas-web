@@ -1,0 +1,742 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+} from "firebase/firestore";
+import { deleteObject, getDownloadURL, ref, uploadBytes } from "firebase/storage";
+import { cloudStorage, db } from "./firebase";
+import type {
+  BattlePhase,
+  GridState,
+  NationData,
+  NationEraData,
+  Point,
+  SavedUnitData,
+  Team,
+  TeamNationSelection,
+  TokenData,
+  UnitData,
+} from "./types";
+import { DEFAULT_UNIT_STAMINA, getBaseAmmoForTokens } from "./gameLogic";
+
+const TOKENS_KEY = "NovaAreas.TokensList";
+const UNITS_KEY = "NovaAreas.UnitsList";
+const NATIONS_KEY = "NovaAreas.NationsList";
+const TEAM_NATIONS_KEY = "NovaAreas.TeamNations";
+const emptyTeamNationSelection: TeamNationSelection = { nationId: "", eraId: "" };
+const RESET_ON_OPEN_KEYS = [
+  "NovaAreas.GridState",
+  "NovaAreas.BoardUnits",
+  "NovaAreas.BackgroundImage",
+] as const;
+
+export type UserLibraryData = {
+  tokens: TokenData[];
+  savedUnits: SavedUnitData[];
+  nations: NationData[];
+};
+
+export type BattleData = {
+  id: string;
+  title: string;
+  grid: GridState;
+  backgroundImage: string | null;
+  backgroundImagePath?: string | null;
+  backgroundImageMode?: BattleBackgroundImageMode;
+  boardUnits: UnitData[];
+  teamNations: Record<Team, TeamNationSelection>;
+  currentTeam: Team;
+  battleTurnTeam: Team;
+  battlePhase: BattlePhase;
+  isBattleStarted: boolean;
+  currentLayer: number;
+  revealedCellsByTeam: Record<Team, string[]>;
+  movedUnitIds: string[];
+  attackedUnitIds: string[];
+  victoryState: BattleVictoryData | null;
+  selectedUnitId: string | null;
+  movingUnitId: string | null;
+  attackingUnitId: string | null;
+  attackTargetUnitId: string | null;
+  movementPath: Point[];
+  pendingMovementRoutes: BattlePendingMovementRoute[];
+  pendingAttackTargets?: BattlePendingAttackTarget[];
+  battleInitialTeamTokenCounts?: Record<Team, number>;
+  appliedTeamMoraleLossThresholds?: Record<Team, number[]>;
+};
+
+export type BattleBackgroundImageMode = "default" | "custom" | "none";
+
+export type BattleVictoryData = {
+  winnerTeam: Team;
+  defeatedTeam: Team;
+  reason: "elimination" | "surrender";
+};
+
+export type BattlePendingMovementRoute = {
+  unitId: string;
+  points: Point[];
+};
+
+export type BattlePendingAttackTarget = {
+  attackerId: string;
+  targetId: string;
+};
+
+export type BattleSummary = {
+  id: string;
+  title: string;
+  updatedAt: string;
+};
+
+export function loadTokens(userId?: string): TokenData[] {
+  return readJson<Partial<TokenData>[]>(getStorageKey(TOKENS_KEY, userId), []).map(normalizeToken);
+}
+
+export function saveTokens(tokens: TokenData[], userId?: string) {
+  writeJson(getStorageKey(TOKENS_KEY, userId), tokens);
+}
+
+export function loadSavedUnits(userId?: string): SavedUnitData[] {
+  return readJson<StoredSavedUnit[]>(getStorageKey(UNITS_KEY, userId), []).map(normalizeUnit);
+}
+
+export function saveSavedUnits(units: SavedUnitData[], userId?: string) {
+  writeJson(getStorageKey(UNITS_KEY, userId), units.map(normalizeUnit));
+}
+
+export function loadNations(userId?: string): NationData[] {
+  return readJson<NationData[]>(getStorageKey(NATIONS_KEY, userId), []).map(normalizeNation);
+}
+
+export function saveNations(nations: NationData[], userId?: string) {
+  writeJson(getStorageKey(NATIONS_KEY, userId), nations);
+}
+
+export async function loadUserLibrary(userId: string): Promise<UserLibraryData | null> {
+  if (!db) return null;
+
+  const snapshot = await getDoc(getUserLibraryDoc(userId));
+  if (!snapshot.exists()) return null;
+
+  return resolveUserLibraryImages(userId, normalizeUserLibrary(snapshot.data()));
+}
+
+export async function saveUserLibrary(userId: string, library: UserLibraryData) {
+  if (!db) throw new Error("Firestore no esta configurado.");
+
+  const cloudLibrary = await prepareUserLibraryForCloud(userId, library);
+
+  await setDoc(
+    getUserLibraryDoc(userId),
+    {
+      ...cloudLibrary,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true },
+  );
+}
+
+export async function listUserBattles(userId: string): Promise<BattleSummary[]> {
+  if (!db) throw new Error("Firestore no esta configurado.");
+
+  const battlesQuery = query(collection(db, "users", userId, "battles"), orderBy("updatedAt", "desc"));
+  const snapshot = await getDocs(battlesQuery);
+
+  return snapshot.docs.map((battleDoc) => {
+    const data = battleDoc.data() as Partial<StoredBattleData>;
+    return {
+      id: battleDoc.id,
+      title: typeof data.title === "string" && data.title ? data.title : "Batalla sin nombre",
+      updatedAt: formatFirestoreDate(data.updatedAt),
+    };
+  });
+}
+
+export async function loadUserBattle(userId: string, battleId: string): Promise<BattleData | null> {
+  if (!db) throw new Error("Firestore no esta configurado.");
+
+  const snapshot = await getDoc(getUserBattleDoc(userId, battleId));
+  if (!snapshot.exists()) return null;
+
+  const data = snapshot.data() as StoredBattleData;
+  const parsedState = parseBattleState(data.stateJson);
+
+  return resolveBattleImages(
+    userId,
+    normalizeBattleData({
+      ...parsedState,
+      id: snapshot.id,
+      title: typeof data.title === "string" && data.title ? data.title : parsedState.title,
+      backgroundImagePath:
+        typeof data.backgroundImagePath === "string" ? data.backgroundImagePath : parsedState.backgroundImagePath,
+    }),
+  );
+}
+
+export async function saveUserBattle(userId: string, battle: BattleData): Promise<string> {
+  if (!db) throw new Error("Firestore no esta configurado.");
+
+  const battleId = battle.id || crypto.randomUUID();
+  const cloudBattle = await prepareBattleForCloud(userId, { ...battle, id: battleId });
+
+  await setDoc(
+    getUserBattleDoc(userId, battleId),
+    {
+      title: cloudBattle.title,
+      stateJson: JSON.stringify(cloudBattle),
+      backgroundImagePath: cloudBattle.backgroundImagePath ?? null,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true },
+  );
+
+  return battleId;
+}
+
+export async function deleteUserBattle(userId: string, battleId: string) {
+  if (!db) throw new Error("Firestore no esta configurado.");
+
+  const battle = await loadUserBattle(userId, battleId);
+  await deleteDoc(getUserBattleDoc(userId, battleId));
+
+  if (battle?.backgroundImagePath && cloudStorage) {
+    await deleteObject(ref(cloudStorage, battle.backgroundImagePath)).catch(() => undefined);
+  }
+}
+
+export function loadTeamNations(userId?: string): Record<Team, TeamNationSelection> {
+  return normalizeTeamNations(readJson<Partial<Record<Team, string>>>(getStorageKey(TEAM_NATIONS_KEY, userId), {}));
+}
+
+export function saveTeamNations(teamNations: Record<Team, TeamNationSelection>, userId?: string) {
+  writeJson(getStorageKey(TEAM_NATIONS_KEY, userId), normalizeTeamNations(teamNations));
+}
+
+export function resetMapStorage() {
+  RESET_ON_OPEN_KEYS.forEach((key) => localStorage.removeItem(key));
+}
+
+function readJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(key: string, value: unknown) {
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
+function getStorageKey(baseKey: string, userId?: string) {
+  return userId ? `${baseKey}.${userId}` : baseKey;
+}
+
+function getUserLibraryDoc(userId: string) {
+  return doc(db!, "users", userId, "libraries", "default");
+}
+
+function getUserBattleDoc(userId: string, battleId: string) {
+  return doc(db!, "users", userId, "battles", battleId);
+}
+
+function normalizeUserLibrary(value: unknown): UserLibraryData {
+  const library = typeof value === "object" && value ? (value as Partial<UserLibraryData>) : {};
+
+  return {
+    tokens: Array.isArray(library.tokens) ? library.tokens.map(normalizeToken) : [],
+    savedUnits: Array.isArray(library.savedUnits) ? library.savedUnits.map(normalizeUnit) : [],
+    nations: Array.isArray(library.nations) ? library.nations.map(normalizeNation) : [],
+  };
+}
+
+async function prepareUserLibraryForCloud(userId: string, library: UserLibraryData): Promise<UserLibraryData> {
+  const normalizedLibrary = normalizeUserLibrary(library);
+
+  return {
+    ...normalizedLibrary,
+    nations: await Promise.all(
+      normalizedLibrary.nations.map(async (nation) => ({
+        ...nation,
+        icon: null,
+        iconPath: await prepareImagePath(
+          nation.icon ?? null,
+          nation.iconPath ?? null,
+          `users/${userId}/library/nations/${nation.id}.webp`,
+        ),
+        eras: await Promise.all(
+          nation.eras.map(async (era) => ({
+            ...era,
+            flag: null,
+            flagPath: await prepareImagePath(
+              era.flag,
+              era.flagPath ?? null,
+              `users/${userId}/library/nations/${nation.id}/eras/${era.id}.webp`,
+            ),
+          })),
+        ),
+      })),
+    ),
+  };
+}
+
+async function resolveUserLibraryImages(userId: string, library: UserLibraryData): Promise<UserLibraryData> {
+  return {
+    ...library,
+    nations: await Promise.all(library.nations.map((nation) => resolveNationImage(userId, nation))),
+  };
+}
+
+async function resolveNationImage(_userId: string, nation: NationData): Promise<NationData> {
+  if (!cloudStorage) return nation;
+  const storage = cloudStorage;
+
+  const resolvedEras = await Promise.all(
+    nation.eras.map(async (era) => {
+      if (!era.flagPath) return era;
+
+      try {
+        return {
+          ...era,
+          flag: await getDownloadURL(ref(storage, era.flagPath)),
+        };
+      } catch {
+        return { ...era, flag: null };
+      }
+    }),
+  );
+
+  if (!nation.iconPath) return { ...nation, eras: resolvedEras };
+
+  try {
+    return {
+      ...nation,
+      icon: await getDownloadURL(ref(storage, nation.iconPath)),
+      eras: resolvedEras,
+    };
+  } catch {
+    return { ...nation, icon: null, eras: resolvedEras };
+  }
+}
+
+async function prepareBattleForCloud(userId: string, battle: BattleData): Promise<BattleData> {
+  const normalizedBattle = normalizeBattleData(battle);
+  const shouldStoreBackground = normalizedBattle.backgroundImageMode === "custom";
+
+  return {
+    ...normalizedBattle,
+    backgroundImage: null,
+    backgroundImagePath: shouldStoreBackground
+      ? await prepareImagePath(
+          normalizedBattle.backgroundImage,
+          normalizedBattle.backgroundImagePath,
+          `users/${userId}/battles/${normalizedBattle.id}/background.webp`,
+        )
+      : null,
+  };
+}
+
+async function resolveBattleImages(_userId: string, battle: BattleData): Promise<BattleData> {
+  if (!battle.backgroundImagePath || !cloudStorage) return battle;
+
+  try {
+    return {
+      ...battle,
+      backgroundImage: await getDownloadURL(ref(cloudStorage, battle.backgroundImagePath)),
+    };
+  } catch {
+    return { ...battle, backgroundImage: null };
+  }
+}
+
+type StoredBattleData = {
+  title?: unknown;
+  stateJson?: unknown;
+  backgroundImagePath?: unknown;
+  updatedAt?: unknown;
+};
+
+type StoredSavedUnit = SavedUnitData &
+  Partial<
+    Pick<
+      UnitData,
+      | "team"
+      | "layer"
+      | "originCellX"
+      | "originCellY"
+      | "morale"
+      | "initialTokenCount"
+      | "appliedMoraleLossThresholds"
+      | "moraleRouted"
+      | "maxStamina"
+      | "currentStamina"
+      | "maxAmmo"
+      | "currentAmmo"
+    >
+  >;
+
+function normalizeUnit(unit: StoredSavedUnit): SavedUnitData {
+  return {
+    id: typeof unit.id === "string" && unit.id ? unit.id : crypto.randomUUID(),
+    sizeX: getFiniteNumber(unit.sizeX, 1),
+    sizeY: getFiniteNumber(unit.sizeY, 1),
+    tokens: Array.isArray(unit.tokens) ? unit.tokens.map(normalizeToken) : [],
+  };
+}
+
+function normalizeToken(token: Partial<TokenData>): TokenData {
+  const baseArmor = getFiniteNumber(token.baseArmor, 0);
+  const currentArmor = getFiniteNumber(token.currentArmor, baseArmor);
+  const defaultBaseArmorDurability = baseArmor > 0 ? 1 : 0;
+  const baseArmorDurability = getFiniteNumber(token.baseArmorDurability, defaultBaseArmorDurability);
+  const currentArmorDurability = getFiniteNumber(token.currentArmorDurability, currentArmor > 0 ? baseArmorDurability : 0);
+
+  return {
+    id: typeof token.id === "string" && token.id ? token.id : crypto.randomUUID(),
+    nameToken: typeof token.nameToken === "string" ? token.nameToken : "Token",
+    baseLife: getFiniteNumber(token.baseLife, 1),
+    currentLife: getFiniteNumber(token.currentLife, getFiniteNumber(token.baseLife, 1)),
+    baseArmor,
+    currentArmor: currentArmorDurability > 0 ? currentArmor : 0,
+    baseArmorDurability,
+    currentArmorDurability,
+    damage: getFiniteNumber(token.damage, 0),
+    aim: getFiniteNumber(token.aim, 0),
+    accuracy: clampNumber(getFiniteNumber(token.accuracy, 100), 0, 100),
+    typeToken: token.typeToken === "ESPADACHIN" ? "ESPADACHIN" : "ARQUERO",
+    nationId: typeof token.nationId === "string" ? token.nationId : undefined,
+    nationEraId: typeof token.nationEraId === "string" ? token.nationEraId : undefined,
+    isEditedInUnit: Boolean(token.isEditedInUnit),
+  };
+}
+
+function normalizeBoardUnit(unit: StoredSavedUnit): UnitData {
+  const normalizedUnit = normalizeUnit(unit);
+  const maxStamina = Math.max(1, getFiniteNumber(unit.maxStamina, DEFAULT_UNIT_STAMINA));
+  const maxAmmo = Math.max(0, getFiniteNumber(unit.maxAmmo, getBaseAmmoForTokens(normalizedUnit.tokens)));
+
+  return {
+    ...normalizedUnit,
+    team: unit.team === "green" ? "green" : "blue",
+    layer: getFiniteNumber(unit.layer, 0),
+    originCellX: getFiniteNumber(unit.originCellX, 0),
+    originCellY: getFiniteNumber(unit.originCellY, 0),
+    morale: clampNumber(getFiniteNumber(unit.morale, 100), 0, 100),
+    initialTokenCount: Math.max(1, getFiniteNumber(unit.initialTokenCount, normalizedUnit.tokens.length)),
+    appliedMoraleLossThresholds: normalizeNumberArray(unit.appliedMoraleLossThresholds),
+    moraleRouted: Boolean(unit.moraleRouted),
+    maxStamina,
+    currentStamina: clampNumber(getFiniteNumber(unit.currentStamina, maxStamina), 0, maxStamina),
+    maxAmmo,
+    currentAmmo: clampNumber(getFiniteNumber(unit.currentAmmo, maxAmmo), 0, maxAmmo),
+  };
+}
+
+function normalizeLegacyNation(nation: NationData) {
+  return {
+    id: typeof nation.id === "string" && nation.id ? nation.id : crypto.randomUUID(),
+    name: typeof nation.name === "string" ? nation.name : "Nación",
+    icon: typeof nation.icon === "string" ? nation.icon : null,
+    iconPath: typeof nation.iconPath === "string" ? nation.iconPath : null,
+  };
+}
+
+function normalizeLegacyTeamNations(teamNations: Partial<Record<Team, string>>): Record<Team, string> {
+  return {
+    blue: typeof teamNations.blue === "string" ? teamNations.blue : "",
+    green: typeof teamNations.green === "string" ? teamNations.green : "",
+  };
+}
+
+function normalizeNation(nation: NationData): NationData {
+  const legacyIcon = typeof nation.icon === "string" ? nation.icon : null;
+  const legacyIconPath = typeof nation.iconPath === "string" ? nation.iconPath : null;
+  const eras = Array.isArray(nation.eras)
+    ? nation.eras.map(normalizeNationEra)
+    : legacyIcon || legacyIconPath
+      ? [{ id: crypto.randomUUID(), year: "Actual", flag: legacyIcon, flagPath: legacyIconPath }]
+      : [];
+
+  return {
+    id: typeof nation.id === "string" && nation.id ? nation.id : crypto.randomUUID(),
+    name: typeof nation.name === "string" ? nation.name : "Nación",
+    eras,
+    icon: legacyIcon,
+    iconPath: legacyIconPath,
+  };
+}
+
+function normalizeNationEra(era: NationEraData): NationEraData {
+  return {
+    id: typeof era.id === "string" && era.id ? era.id : crypto.randomUUID(),
+    year: typeof era.year === "string" && era.year.trim() ? era.year.trim() : "Actual",
+    flag: typeof era.flag === "string" ? era.flag : null,
+    flagPath: typeof era.flagPath === "string" ? era.flagPath : null,
+  };
+}
+
+function normalizeTeamNations(
+  teamNations: Partial<Record<Team, string | Partial<TeamNationSelection>>>,
+): Record<Team, TeamNationSelection> {
+  return {
+    blue: normalizeTeamNationSelection(teamNations.blue),
+    green: normalizeTeamNationSelection(teamNations.green),
+  };
+}
+
+function normalizeTeamNationSelection(value: string | Partial<TeamNationSelection> | undefined): TeamNationSelection {
+  if (typeof value === "string") return { nationId: value, eraId: "" };
+  if (typeof value !== "object" || !value) return { ...emptyTeamNationSelection };
+
+  return {
+    nationId: typeof value.nationId === "string" ? value.nationId : "",
+    eraId: typeof value.eraId === "string" ? value.eraId : "",
+  };
+}
+
+function normalizeBattleData(value: unknown): BattleData {
+  const battle = typeof value === "object" && value ? (value as Partial<BattleData>) : {};
+
+  return {
+    id: typeof battle.id === "string" && battle.id ? battle.id : crypto.randomUUID(),
+    title: typeof battle.title === "string" && battle.title ? battle.title : "Batalla sin nombre",
+    grid: normalizeGrid(battle.grid),
+    backgroundImage: typeof battle.backgroundImage === "string" ? battle.backgroundImage : null,
+    backgroundImagePath: typeof battle.backgroundImagePath === "string" ? battle.backgroundImagePath : null,
+    backgroundImageMode: normalizeBattleBackgroundMode(battle),
+    boardUnits: Array.isArray(battle.boardUnits) ? battle.boardUnits.map(normalizeBoardUnit) : [],
+    teamNations: normalizeTeamNations(battle.teamNations ?? {}),
+    currentTeam: battle.currentTeam === "green" ? "green" : "blue",
+    battleTurnTeam: battle.battleTurnTeam === "green" ? "green" : "blue",
+    battlePhase: battle.battlePhase === "attack" ? "attack" : "movement",
+    isBattleStarted: Boolean(battle.isBattleStarted),
+    currentLayer: getFiniteNumber(battle.currentLayer, 0),
+    revealedCellsByTeam: normalizeRevealedCells(battle.revealedCellsByTeam),
+    movedUnitIds: Array.isArray(battle.movedUnitIds) ? battle.movedUnitIds.filter(isString) : [],
+    attackedUnitIds: Array.isArray(battle.attackedUnitIds) ? battle.attackedUnitIds.filter(isString) : [],
+    victoryState: normalizeVictoryState(battle.victoryState),
+    selectedUnitId: typeof battle.selectedUnitId === "string" ? battle.selectedUnitId : null,
+    movingUnitId: typeof battle.movingUnitId === "string" ? battle.movingUnitId : null,
+    attackingUnitId: typeof battle.attackingUnitId === "string" ? battle.attackingUnitId : null,
+    attackTargetUnitId: typeof battle.attackTargetUnitId === "string" ? battle.attackTargetUnitId : null,
+    movementPath: normalizePoints(battle.movementPath),
+    pendingMovementRoutes: normalizePendingMovementRoutes(battle.pendingMovementRoutes),
+    pendingAttackTargets: normalizePendingAttackTargets(battle.pendingAttackTargets),
+    battleInitialTeamTokenCounts: normalizeTeamTokenCounts(battle.battleInitialTeamTokenCounts),
+    appliedTeamMoraleLossThresholds: normalizeTeamThresholds(battle.appliedTeamMoraleLossThresholds),
+  };
+}
+
+function normalizeTeamTokenCounts(value: unknown): Record<Team, number> {
+  const counts = typeof value === "object" && value ? (value as Partial<Record<Team, unknown>>) : {};
+
+  return {
+    blue: getFiniteNumber(counts.blue, 0),
+    green: getFiniteNumber(counts.green, 0),
+  };
+}
+
+function normalizeTeamThresholds(value: unknown): Record<Team, number[]> {
+  const thresholds = typeof value === "object" && value ? (value as Partial<Record<Team, unknown>>) : {};
+
+  return {
+    blue: normalizeNumberArray(thresholds.blue),
+    green: normalizeNumberArray(thresholds.green),
+  };
+}
+
+function normalizeNumberArray(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+
+  return value.filter((item): item is number => typeof item === "number" && Number.isFinite(item));
+}
+
+function normalizePendingAttackTargets(value: unknown): BattlePendingAttackTarget[] {
+  if (!Array.isArray(value)) return [];
+
+  return value
+    .map((attack) => {
+      const pendingAttack = typeof attack === "object" && attack ? (attack as Partial<BattlePendingAttackTarget>) : {};
+      return {
+        attackerId: typeof pendingAttack.attackerId === "string" ? pendingAttack.attackerId : "",
+        targetId: typeof pendingAttack.targetId === "string" ? pendingAttack.targetId : "",
+      };
+    })
+    .filter((attack) => attack.attackerId && attack.targetId);
+}
+
+function normalizeBattleBackgroundMode(battle: Partial<BattleData>): BattleBackgroundImageMode {
+  if (
+    battle.backgroundImageMode === "default" ||
+    battle.backgroundImageMode === "custom" ||
+    battle.backgroundImageMode === "none"
+  ) {
+    return battle.backgroundImageMode;
+  }
+
+  return typeof battle.backgroundImage === "string" || typeof battle.backgroundImagePath === "string" ? "custom" : "default";
+}
+
+function parseBattleState(stateJson: unknown): Partial<BattleData> {
+  if (typeof stateJson !== "string") return {};
+
+  try {
+    const parsed = JSON.parse(stateJson);
+    return typeof parsed === "object" && parsed ? (parsed as Partial<BattleData>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function normalizeGrid(grid: unknown): GridState {
+  const candidate = typeof grid === "object" && grid ? (grid as Partial<GridState>) : {};
+  const width = Math.max(1, Math.trunc(getFiniteNumber(candidate.width, 30)));
+  const height = Math.max(1, Math.trunc(getFiniteNumber(candidate.height, 45)));
+
+  return {
+    width,
+    height,
+    cells: Array.from({ length: width }, (_, x) =>
+      Array.from({ length: height }, (_, y) => ({
+        height: getStoredCellHeight(candidate.cells, x, y),
+      })),
+    ),
+  };
+}
+
+function getStoredCellHeight(cells: GridState["cells"] | undefined, x: number, y: number) {
+  const value = Array.isArray(cells) ? cells[x]?.[y]?.height : undefined;
+  return getFiniteNumber(value, 0);
+}
+
+function getFiniteNumber(value: unknown, fallback: number) {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function clampNumber(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function normalizeRevealedCells(value: unknown): Record<Team, string[]> {
+  const cells = typeof value === "object" && value ? (value as Partial<Record<Team, unknown>>) : {};
+
+  return {
+    blue: Array.isArray(cells.blue) ? cells.blue.filter(isString) : [],
+    green: Array.isArray(cells.green) ? cells.green.filter(isString) : [],
+  };
+}
+
+function normalizeVictoryState(value: unknown): BattleVictoryData | null {
+  const victory = typeof value === "object" && value ? (value as Partial<BattleVictoryData>) : null;
+  if (!victory) return null;
+
+  return {
+    winnerTeam: victory.winnerTeam === "green" ? "green" : "blue",
+    defeatedTeam: victory.defeatedTeam === "green" ? "green" : "blue",
+    reason: victory.reason === "surrender" ? "surrender" : "elimination",
+  };
+}
+
+function normalizePendingMovementRoutes(value: unknown): BattlePendingMovementRoute[] {
+  if (!Array.isArray(value)) return [];
+
+  return value
+    .map((route) => {
+      const pendingRoute = typeof route === "object" && route ? (route as Partial<BattlePendingMovementRoute>) : {};
+      return {
+        unitId: typeof pendingRoute.unitId === "string" ? pendingRoute.unitId : "",
+        points: normalizePoints(pendingRoute.points),
+      };
+    })
+    .filter((route) => route.unitId && route.points.length > 0);
+}
+
+function normalizePoints(value: unknown): Point[] {
+  if (!Array.isArray(value)) return [];
+
+  return value.map(normalizePoint).filter((point): point is Point => point !== null);
+}
+
+function normalizePoint(value: unknown): Point | null {
+  const point = typeof value === "object" && value ? (value as Partial<Point>) : {};
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return null;
+
+  return {
+    x: getFiniteNumber(point.x, 0),
+    y: getFiniteNumber(point.y, 0),
+  };
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+async function prepareImagePath(source: string | null, currentPath: string | null | undefined, destinationPath: string) {
+  if (!source) return null;
+  if (currentPath && !source.startsWith("data:") && !source.startsWith("blob:")) return currentPath;
+  if (!cloudStorage) throw new Error("Firebase Storage no esta configurado.");
+
+  const blob = await compressImageSource(source);
+  await uploadBytes(ref(cloudStorage, destinationPath), blob, { contentType: blob.type });
+
+  return destinationPath;
+}
+
+async function compressImageSource(source: string): Promise<Blob> {
+  const image = await loadImage(source);
+  const maxSize = 1600;
+  const scale = Math.min(1, maxSize / Math.max(image.naturalWidth, image.naturalHeight));
+  const width = Math.max(1, Math.round(image.naturalWidth * scale));
+  const height = Math.max(1, Math.round(image.naturalHeight * scale));
+  const canvas = document.createElement("canvas");
+
+  canvas.width = width;
+  canvas.height = height;
+  canvas.getContext("2d")?.drawImage(image, 0, 0, width, height);
+
+  try {
+    return await canvasToBlob(canvas, "image/webp", 0.72);
+  } catch {
+    return canvasToBlob(canvas, "image/jpeg", 0.78);
+  }
+}
+
+function loadImage(source: string) {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.crossOrigin = "anonymous";
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("No se pudo cargar la imagen para comprimirla."));
+    image.src = source;
+  });
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number) {
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("No se pudo comprimir la imagen."));
+      },
+      type,
+      quality,
+    );
+  });
+}
+
+function formatFirestoreDate(value: unknown) {
+  const date =
+    typeof value === "object" && value && "toDate" in value && typeof value.toDate === "function"
+      ? value.toDate()
+      : null;
+
+  return date instanceof Date ? date.toLocaleString() : "";
+}

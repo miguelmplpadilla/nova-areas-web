@@ -1,0 +1,241 @@
+import type { GridState, Point, SavedUnitData, Team, TokenData, TokenFormData, UnitData } from "./types";
+
+export const MAX_LAYERS = 10;
+export const MAX_UNIT_BLOCKS = 4;
+export const TOKENS_PER_BLOCK = 2;
+export const MAX_BLOCK_HEIGHT = 4;
+export const DEFAULT_UNIT_STAMINA = 10;
+export const AMMO_PER_RANGED_TOKEN = 5;
+
+export function createId() {
+  return crypto.randomUUID();
+}
+
+export function createGrid(width = 30, height = 45): GridState {
+  return {
+    width,
+    height,
+    cells: Array.from({ length: width }, () =>
+      Array.from({ length: height }, () => ({ height: 0 })),
+    ),
+  };
+}
+
+export function resizeGrid(previous: GridState, width: number, height: number): GridState {
+  const next = createGrid(width, height);
+
+  for (let x = 0; x < Math.min(previous.width, width); x += 1) {
+    for (let y = 0; y < Math.min(previous.height, height); y += 1) {
+      next.cells[x][y] = previous.cells[x][y];
+    }
+  }
+
+  return next;
+}
+
+export function cloneToken(token: TokenData): TokenData {
+  return { ...token };
+}
+
+export function createTokenFromForm(form: TokenFormData): TokenData | null {
+  const baseLife = parseNumber(form.baseLife);
+  const currentLife = parseNumber(form.currentLife || form.baseLife);
+  const baseArmor = parseNumber(form.baseArmor);
+  const currentArmor = parseNumber(form.currentArmor || form.baseArmor);
+  const baseArmorDurability = parseNumber(form.baseArmorDurability);
+  const currentArmorDurability = parseNumber(form.currentArmorDurability || form.baseArmorDurability);
+  const damage = parseNumber(form.damage);
+  const aim = parseNumber(form.aim);
+  const accuracy = parseNumber(form.accuracy);
+
+  if (
+    !form.nameToken.trim() ||
+    baseLife === null ||
+    currentLife === null ||
+    baseArmor === null ||
+    currentArmor === null ||
+    baseArmorDurability === null ||
+    currentArmorDurability === null ||
+    damage === null ||
+    aim === null ||
+    accuracy === null ||
+    baseLife < 0 ||
+    currentLife < 0 ||
+    baseArmor < 0 ||
+    currentArmor < 0 ||
+    baseArmorDurability < 0 ||
+    currentArmorDurability < 0 ||
+    damage < 0 ||
+    aim < 0 ||
+    aim > 100 ||
+    accuracy < 0 ||
+    accuracy > 100
+  ) {
+    return null;
+  }
+
+  return {
+    id: createId(),
+    nameToken: form.nameToken.trim(),
+    baseLife,
+    currentLife,
+    baseArmor,
+    currentArmor,
+    baseArmorDurability,
+    currentArmorDurability,
+    damage,
+    aim,
+    accuracy,
+    typeToken: form.typeToken,
+    nationId: form.nationId || undefined,
+    nationEraId: form.nationEraId || undefined,
+    isEditedInUnit: false,
+  };
+}
+
+export function tokenToForm(token: TokenData): TokenFormData {
+  return {
+    nameToken: token.nameToken,
+    baseLife: String(token.baseLife),
+    currentLife: String(token.currentLife),
+    baseArmor: String(token.baseArmor),
+    currentArmor: String(token.currentArmor),
+    baseArmorDurability: String(token.baseArmorDurability ?? (token.baseArmor > 0 ? 1 : 0)),
+    currentArmorDurability: String(token.currentArmorDurability ?? (token.currentArmor > 0 ? 1 : 0)),
+    damage: String(token.damage),
+    aim: String(token.aim),
+    accuracy: String(token.accuracy),
+    typeToken: token.typeToken,
+    nationId: token.nationId ?? "",
+    nationEraId: token.nationEraId ?? "",
+  };
+}
+
+export function applyFormToToken(token: TokenData, form: TokenFormData): TokenData | null {
+  const parsed = createTokenFromForm(form);
+  if (!parsed) return null;
+
+  return {
+    ...parsed,
+    id: token.id,
+    isEditedInUnit: token.isEditedInUnit,
+  };
+}
+
+export function maxTokensForUnit(unit: Pick<UnitData, "sizeX" | "sizeY">) {
+  return Math.max(1, unit.sizeX * unit.sizeY) * TOKENS_PER_BLOCK;
+}
+
+export function getUnitCells(unit: Pick<UnitData, "originCellX" | "originCellY" | "sizeX" | "sizeY">): Point[] {
+  const cells: Point[] = [];
+
+  for (let x = 0; x < unit.sizeX; x += 1) {
+    for (let y = 0; y < unit.sizeY; y += 1) {
+      cells.push({ x: unit.originCellX + x, y: unit.originCellY + y });
+    }
+  }
+
+  return cells;
+}
+
+export function findUnitAt(units: UnitData[], cell: Point, layer: number): UnitData | undefined {
+  return units.find(
+    (unit) =>
+      unit.layer === layer &&
+      getUnitCells(unit).some((unitCell) => unitCell.x === cell.x && unitCell.y === cell.y),
+  );
+}
+
+export function canPlaceUnit(
+  unit: Pick<UnitData, "id" | "layer" | "originCellX" | "originCellY" | "sizeX" | "sizeY">,
+  grid: GridState,
+  units: UnitData[],
+  ignoredUnitId?: string,
+) {
+  if (unit.sizeX < 1 || unit.sizeY < 1 || unit.sizeX * unit.sizeY > MAX_UNIT_BLOCKS) return false;
+
+  return getUnitCells(unit).every((cell) => {
+    if (cell.x < 0 || cell.y < 0 || cell.x >= grid.width || cell.y >= grid.height) return false;
+    if (grid.cells[cell.x][cell.y].height > 1) return false;
+
+    const occupied = findUnitAt(units, cell, unit.layer);
+    return !occupied || occupied.id === ignoredUnitId;
+  });
+}
+
+export function createUnitFromToken(token: TokenData, cell: Point, layer: number, team: Team): UnitData {
+  const maxAmmo = getBaseAmmoForTokens([token]);
+
+  return {
+    id: createId(),
+    team,
+    layer,
+    originCellX: cell.x,
+    originCellY: cell.y,
+    sizeX: 1,
+    sizeY: 1,
+    tokens: [cloneToken(token)],
+    morale: 100,
+    initialTokenCount: 1,
+    appliedMoraleLossThresholds: [],
+    moraleRouted: false,
+    maxStamina: DEFAULT_UNIT_STAMINA,
+    currentStamina: DEFAULT_UNIT_STAMINA,
+    maxAmmo,
+    currentAmmo: maxAmmo,
+  };
+}
+
+export function cloneUnitForBoard(unit: SavedUnitData, cell: Point, layer: number, team: Team): UnitData {
+  const maxAmmo = getBaseAmmoForTokens(unit.tokens);
+
+  return {
+    ...unit,
+    id: createId(),
+    team,
+    layer,
+    originCellX: cell.x,
+    originCellY: cell.y,
+    tokens: unit.tokens.map(cloneToken),
+    morale: 100,
+    initialTokenCount: unit.tokens.length,
+    appliedMoraleLossThresholds: [],
+    moraleRouted: false,
+    maxStamina: DEFAULT_UNIT_STAMINA,
+    currentStamina: DEFAULT_UNIT_STAMINA,
+    maxAmmo,
+    currentAmmo: maxAmmo,
+  };
+}
+
+export function getBaseAmmoForTokens(tokens: TokenData[]) {
+  return tokens.filter((token) => token.typeToken === "ARQUERO").length * AMMO_PER_RANGED_TOKEN;
+}
+
+export function summarizeTokens(tokens: TokenData[], typeFilter: "TODOS" | TokenData["typeToken"]) {
+  const visibleTokens = typeFilter === "TODOS" ? tokens : tokens.filter((token) => token.typeToken === typeFilter);
+
+  return visibleTokens.reduce(
+    (total, token) => ({
+      life: total.life + token.currentLife,
+      armor: total.armor + token.currentArmor,
+      damage: total.damage + token.damage,
+      aim: total.aim + token.aim,
+      rangedDamage: total.rangedDamage + (token.typeToken === "ARQUERO" ? token.damage : 0),
+      meleeDamage: total.meleeDamage + (token.typeToken === "ESPADACHIN" ? token.damage : 0),
+      rangedAim: total.rangedAim + (token.typeToken === "ARQUERO" ? token.aim : 0),
+      meleeAim: total.meleeAim + (token.typeToken === "ESPADACHIN" ? token.aim : 0),
+      count: total.count + 1,
+    }),
+    { life: 0, armor: 0, damage: 0, aim: 0, rangedDamage: 0, meleeDamage: 0, rangedAim: 0, meleeAim: 0, count: 0 },
+  );
+}
+
+export function distanceInCells(start: Point, end: Point) {
+  return Math.abs(end.x - start.x) + Math.abs(end.y - start.y);
+}
+
+function parseNumber(value: string) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
