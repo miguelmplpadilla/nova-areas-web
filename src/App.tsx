@@ -21,6 +21,8 @@ import {
   resizeGrid,
   summarizeTokens,
   tokenToForm,
+  rollDice,
+  getTokenDamageValue,
 } from "./gameLogic";
 import {
   loadNations,
@@ -68,8 +70,10 @@ const emptyTokenForm: TokenFormData = {
   baseArmor: "",
   currentArmor: "",
   baseArmorDurability: "",
-  currentArmorDurability: "",
   damage: "",
+  useDice: "false",
+  diceCount: "",
+  diceFaces: "",
   aim: "",
   accuracy: "100",
   typeToken: "ARQUERO",
@@ -79,6 +83,35 @@ const emptyTokenForm: TokenFormData = {
 
 const tokenTypes: TokenType[] = ["ARQUERO", "ESPADACHIN"];
 const teams: Team[] = ["blue", "green"];
+
+const randomTokenNames = [
+  "Guerrero", "Centinela", "Vigía", "Cazador", "Paladín", "Explorador",
+  "Berserker", "Legionario", "Cruzado", "Mercenario", "Gladiador", "Samurái",
+  "Dragón", "Fénix", "Halcón", "Lobo", "Serpiente", "Cuervo",
+];
+
+function randomTokenForm(): TokenFormData {
+  const pick = <T,>(arr: T[]): T => arr[Math.floor(Math.random() * arr.length)];
+  const rand = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
+  const useDice = Math.random() > 0.5;
+  return {
+    nameToken: `${pick(randomTokenNames)} ${rand(1, 999)}`,
+    baseLife: String(rand(50, 300)),
+    currentLife: "",
+    baseArmor: String(rand(0, 50)),
+    currentArmor: "",
+    baseArmorDurability: String(rand(1, 20)),
+    damage: useDice ? "" : String(rand(5, 60)),
+    useDice: useDice ? "true" : "false",
+    diceCount: useDice ? String(rand(1, 4)) : "",
+    diceFaces: useDice ? String(pick([4, 6, 8, 10, 12, 20])) : "",
+    aim: String(rand(1, 80)),
+    accuracy: String(rand(30, 100)),
+    typeToken: pick(tokenTypes),
+    nationId: "",
+    nationEraId: "",
+  };
+}
 const CELL_SIZE = 44;
 const METERS_PER_CELL = 1;
 const MIN_GRID_SIZE = 10;
@@ -203,10 +236,7 @@ type VictoryState = {
   reason: VictoryReason;
 };
 
-type PendingCloudSave = {
-  cloudLibrary: UserLibraryData;
-  missingLibrary: UserLibraryData;
-};
+
 
 type GroupAttackContribution = {
   unit: UnitData;
@@ -240,6 +270,25 @@ type VisibleGridRange = {
   maxX: number;
   minY: number;
   maxY: number;
+};
+
+type BattleLogAction = "initial_position" | "battle_start" | "turn_start" | "movement" | "attack" | "surrender" | "victory";
+
+type BattleLogEntry = {
+  id: string;
+  turn: number;
+  team: Team;
+  phase: BattlePhase;
+  action: BattleLogAction;
+  description: string;
+  timestamp: number;
+  snapshot: BattleSnapshot | null;
+};
+
+type BattleSnapshot = {
+  boardUnits: UnitData[];
+  gridWidth: number;
+  gridHeight: number;
 };
 
 type AppProps = {
@@ -321,13 +370,17 @@ export default function App({ user }: AppProps) {
   const [pendingGridSize, setPendingGridSize] = useState<PendingGridSize | null>(null);
   const [status, setStatus] = useState("Listo");
   const [isUserLibraryReady, setIsUserLibraryReady] = useState(false);
-  const [pendingCloudSave, setPendingCloudSave] = useState<PendingCloudSave | null>(null);
+
   const [currentBattleId, setCurrentBattleId] = useState<string | null>(null);
   const [battleTitle, setBattleTitle] = useState(() => appText[language].untitledBattle);
   const [isBattleListOpen, setIsBattleListOpen] = useState(false);
   const [battleSummaries, setBattleSummaries] = useState<BattleSummary[]>([]);
   const [isSavingBattle, setIsSavingBattle] = useState(false);
   const [isLoadingBattles, setIsLoadingBattles] = useState(false);
+  const [battleLog, setBattleLog] = useState<BattleLogEntry[]>([]);
+  const [isBattleLogOpen, setIsBattleLogOpen] = useState(false);
+  const [expandedLogEntryId, setExpandedLogEntryId] = useState<string | null>(null);
+  const [battleTurnNumber, setBattleTurnNumber] = useState(1);
   const [boardZoom, setBoardZoom] = useState(1);
   const [boardPan, setBoardPan] = useState<Point>({ x: 0, y: 0 });
   const [boardFrameSize, setBoardFrameSize] = useState({ width: 0, height: 0 });
@@ -489,27 +542,17 @@ export default function App({ user }: AppProps) {
         const cloudLibrary = await loadUserLibrary(user.uid);
         if (!isCurrentUser) return;
 
-        if (!cloudLibrary) {
-          applyUserLibrary(localLibrary, true);
-          setPendingCloudSave(null);
-          setIsUserLibraryReady(true);
-          await saveUserLibrary(user.uid, localLibrary);
-          if (isCurrentUser) setStatus("Biblioteca sincronizada");
-          return;
-        }
+        const mergedLibrary = cloudLibrary
+          ? mergeLibraries(cloudLibrary, localLibrary)
+          : localLibrary;
 
-        const missingLibrary = getMissingLocalLibrary(localLibrary, cloudLibrary);
-
-        if (hasLibraryItems(missingLibrary)) {
-          setPendingCloudSave({ cloudLibrary, missingLibrary });
-          applyUserLibrary(cloudLibrary, true, false);
-          setStatus("Hay datos locales sin guardar en la nube");
-          return;
-        }
-
-        applyUserLibrary(cloudLibrary, true);
-        setPendingCloudSave(null);
+        applyUserLibrary(mergedLibrary, true);
         setIsUserLibraryReady(true);
+
+        if (!cloudLibrary || mergedLibrary !== cloudLibrary) {
+          await saveUserLibrary(user.uid, mergedLibrary);
+        }
+
         if (isCurrentUser) setStatus("Biblioteca sincronizada");
       } catch (error) {
         console.error("No se pudo sincronizar la biblioteca con Firestore", error);
@@ -526,17 +569,17 @@ export default function App({ user }: AppProps) {
     };
   }, [user.uid]);
   useEffect(() => {
-    if (pendingCloudSave) return;
+    if (!isUserLibraryReady) return;
     saveTokens(tokens, user.uid);
-  }, [pendingCloudSave, tokens, user.uid]);
+  }, [isUserLibraryReady, tokens, user.uid]);
   useEffect(() => {
-    if (pendingCloudSave) return;
+    if (!isUserLibraryReady) return;
     saveSavedUnits(savedUnits, user.uid);
-  }, [pendingCloudSave, savedUnits, user.uid]);
+  }, [isUserLibraryReady, savedUnits, user.uid]);
   useEffect(() => {
-    if (pendingCloudSave) return;
+    if (!isUserLibraryReady) return;
     saveNations(nations, user.uid);
-  }, [nations, pendingCloudSave, user.uid]);
+  }, [isUserLibraryReady, nations, user.uid]);
   useEffect(() => {
     if (!isUserLibraryReady) return;
 
@@ -545,10 +588,12 @@ export default function App({ user }: AppProps) {
     if (serializedLibrary === lastSavedUserLibraryRef.current) return;
 
     lastSavedUserLibraryRef.current = serializedLibrary;
-    void saveUserLibrary(user.uid, userLibrary).catch((error) => {
+    void saveUserLibrary(user.uid, userLibrary).then(() => {
+      setStatus("Biblioteca guardada en la nube");
+    }).catch((error) => {
       console.error("No se pudo guardar la biblioteca en Firestore", error);
       lastSavedUserLibraryRef.current = "";
-      setStatus("No se pudo sincronizar la biblioteca");
+      setStatus(`Error al guardar: ${error instanceof Error ? error.message : String(error)}`);
     });
   }, [isUserLibraryReady, nations, savedUnits, tokens, user.uid]);
   useEffect(() => saveTeamNations(teamNations, user.uid), [teamNations, user.uid]);
@@ -664,6 +709,51 @@ export default function App({ user }: AppProps) {
     };
   }, [resizeDrag, boardUnits, grid]);
 
+  useEffect(() => {
+    if (!dragPayload) return;
+
+    function getCellFromClient(clientX: number, clientY: number): Point | null {
+      const board = gridBoardRef.current;
+      if (!board) return null;
+      return getBoardPointerFromClient(board, clientX, clientY, grid)?.cell ?? null;
+    }
+
+    function handlePointerMove(event: MouseEvent) {
+      const nextCell = getCellFromClient(event.clientX, event.clientY);
+      setDragTargetCell((currentCell) => (arePointsEqual(currentCell, nextCell) ? currentCell : nextCell));
+    }
+
+    function handlePointerUp(event: MouseEvent) {
+      const cell = getCellFromClient(event.clientX, event.clientY);
+
+      if (cell) {
+        if (dragPayload.kind === "token") {
+          const token = tokens.find((item) => item.id === dragPayload.tokenId);
+          if (token) placeToken(token, cell);
+        }
+
+        if (dragPayload.kind === "savedUnit") {
+          const unit = savedUnits.find((item) => item.id === dragPayload.unitId);
+          if (unit) placeSavedUnit(unit, cell);
+        }
+
+        if (dragPayload.kind === "boardUnit") {
+          moveUnit(dragPayload.unitId, cell);
+        }
+      }
+
+      finishDrag();
+    }
+
+    window.addEventListener("mousemove", handlePointerMove);
+    window.addEventListener("mouseup", handlePointerUp);
+
+    return () => {
+      window.removeEventListener("mousemove", handlePointerMove);
+      window.removeEventListener("mouseup", handlePointerUp);
+    };
+  }, [dragPayload, tokens, savedUnits, grid, boardUnits, currentLayer, currentTeam]);
+
   function changeMode(nextMode: Mode) {
     if (isBattleStarted && nextMode !== "select" && nextMode !== "ruler") return;
 
@@ -679,6 +769,66 @@ export default function App({ user }: AppProps) {
     setRulerCursorPosition(null);
     setIsRulerDrawing(false);
     setStatus(modeLabel(nextMode));
+  }
+
+  function exportBattleLogToPdf() {
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) return;
+
+    const teamColor = (team: string) => team === "blue" ? "#2f6f8f" : "#2e8a57";
+    const rows = battleLog.map((entry) => {
+      const snapshotHtml = entry.snapshot ? renderSnapshotToHtml(entry.snapshot) : "";
+      return `
+        <div style="border:1px solid #ddd;border-radius:6px;padding:10px;margin-bottom:8px;">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span style="background:${teamColor(entry.team)};color:#fff;padding:2px 8px;border-radius:4px;font-size:12px;">${formatTeam(entry.team)}</span>
+            <span style="font-weight:600;">Turno ${entry.turn}</span>
+            <span style="color:#687680;">${formatLogAction(entry.action, l)}</span>
+            <span>${translateStatus(entry.description, language)}</span>
+            <span style="color:#999;font-size:12px;">${new Date(entry.timestamp).toLocaleTimeString()}</span>
+          </div>
+          ${snapshotHtml ? `<div style="margin-top:8px;">${snapshotHtml}</div>` : ""}
+        </div>
+      `;
+    }).join("");
+
+    printWindow.document.write(`
+      <!DOCTYPE html>
+      <html>
+      <head><title>${l("Log de batalla")} - ${battleTitle}</title>
+      <style>body{font-family:sans-serif;padding:20px;max-width:900px;margin:0 auto;}h1{font-size:18px;}</style>
+      </head>
+      <body>
+        <h1>${l("Log de batalla")} - ${battleTitle}</h1>
+        ${rows}
+      </body>
+      </html>
+    `);
+    printWindow.document.close();
+    printWindow.focus();
+    printWindow.print();
+  }
+
+  function createBattleSnapshot(): BattleSnapshot {
+    return {
+      boardUnits: boardUnits.map((unit) => ({ ...unit, tokens: unit.tokens.map((t) => ({ ...t })) })),
+      gridWidth: grid.width,
+      gridHeight: grid.height,
+    };
+  }
+
+  function addLogEntry(action: BattleLogAction, description: string, team: Team, phase: BattlePhase, turn: number, includeSnapshot = true) {
+    const entry: BattleLogEntry = {
+      id: createId(),
+      turn,
+      team,
+      phase,
+      action,
+      description,
+      timestamp: Date.now(),
+      snapshot: includeSnapshot ? createBattleSnapshot() : null,
+    };
+    setBattleLog((prev) => [...prev, entry]);
   }
 
   function startBattle() {
@@ -716,7 +866,11 @@ export default function App({ user }: AppProps) {
     setEditingNationId(null);
     setIsPaintingHeight(false);
     setHeightBrushPosition(null);
+    setBattleLog([]);
+    setBattleTurnNumber(1);
     setStatus("Batalla iniciada");
+    addLogEntry("initial_position", "Posición inicial de las unidades", currentTeam, "movement", 0);
+    addLogEntry("battle_start", `Batalla iniciada - Turno del bando ${formatTeam(currentTeam)}`, currentTeam, "movement", 1);
   }
 
   function declareVictory(winnerTeam: Team, defeatedTeam: Team, reason: VictoryReason) {
@@ -730,11 +884,13 @@ export default function App({ user }: AppProps) {
     setPendingAttackTargets([]);
     setMoraleModalUnitId(null);
     setStatus(`Victoria del bando ${formatTeam(winnerTeam)}`);
+    addLogEntry("victory", `Victoria del bando ${formatTeam(winnerTeam)} por ${reason === "elimination" ? "eliminación" : "rendición"}`, winnerTeam, battlePhase, battleTurnNumber);
   }
 
   function surrenderActiveTeam() {
     if (!isBattleStarted || isMovementAnimating || victoryState) return;
 
+    addLogEntry("surrender", `El bando ${formatTeam(battleTurnTeam)} se ha rendido`, battleTurnTeam, battlePhase, battleTurnNumber);
     declareVictory(getOpposingTeam(battleTurnTeam), battleTurnTeam, "surrender");
   }
 
@@ -807,6 +963,10 @@ export default function App({ user }: AppProps) {
     setVisibleGridRange(getFullVisibleGridRange(freshGrid));
     setCurrentBattleId(null);
     setBattleTitle("Batalla sin nombre");
+    setBattleLog([]);
+    setBattleTurnNumber(1);
+    setIsBattleLogOpen(false);
+    setExpandedLogEntryId(null);
     clearMovementRoute();
     clearAttackTargeting();
     resetMapStorage();
@@ -841,6 +1001,8 @@ export default function App({ user }: AppProps) {
       pendingAttackTargets,
       battleInitialTeamTokenCounts,
       appliedTeamMoraleLossThresholds,
+      battleLog,
+      battleTurnNumber,
     };
   }
 
@@ -939,6 +1101,8 @@ export default function App({ user }: AppProps) {
     setMovementPath(battle.movementPath);
     setPendingMovementRoutes(battle.pendingMovementRoutes);
     setPendingAttackTargets(battle.pendingAttackTargets ?? []);
+    setBattleLog(Array.isArray(battle.battleLog) ? battle.battleLog as BattleLogEntry[] : []);
+    setBattleTurnNumber(typeof battle.battleTurnNumber === "number" ? battle.battleTurnNumber : 1);
     setGridWidthDraft(String(battle.grid.width));
     setGridHeightDraft(String(battle.grid.height));
     setSelectedTokenId(null);
@@ -968,6 +1132,8 @@ export default function App({ user }: AppProps) {
     if (isMovementAnimating || victoryState) return;
 
     const nextTeam = getOpposingTeam(battleTurnTeam);
+    const nextTurn = battleTurnNumber + 1;
+    setBattleTurnNumber(nextTurn);
     setBattleTurnTeam(nextTeam);
     setBattlePhase("movement");
     setSelectedUnitId(null);
@@ -982,6 +1148,7 @@ export default function App({ user }: AppProps) {
     clearMovementRoute();
     clearAttackTargeting();
     setStatus(`Turno del bando ${formatTeam(nextTeam)}`);
+    addLogEntry("turn_start", `Turno ${nextTurn} - Bando ${formatTeam(nextTeam)}`, nextTeam, "movement", nextTurn);
   }
 
   function clearMovementRoute() {
@@ -1403,11 +1570,11 @@ export default function App({ user }: AppProps) {
     const damage = totalDamage;
     const wasDestroyed = destroyedTargetIds.size > 0;
     clearAttackTargeting();
-    setStatus(
-      wasDestroyed
-        ? `Unidad eliminada por ${damage} de daño combinado`
-        : `${damage} de daño combinado aplicado por ${contributions.length} unidades`,
-    );
+    const attackDescription = wasDestroyed
+      ? `Unidad eliminada por ${damage} de daño combinado`
+      : `${damage} de daño combinado aplicado por ${contributions.length} unidades`;
+    setStatus(attackDescription);
+    addLogEntry("attack", attackDescription, battleTurnTeam, "attack", battleTurnNumber);
     if (defeatedTeam) {
       return {
         nextBoardUnits,
@@ -1475,13 +1642,16 @@ export default function App({ user }: AppProps) {
         return remainingIds.includes(attacker.id) ? remainingIds : [...remainingIds, attacker.id];
       });
       setStatus(`Unidad eliminada por ${damage} de daño`);
+      addLogEntry("attack", `Unidad eliminada por ${damage} de daño`, battleTurnTeam, "attack", battleTurnNumber);
       if (defeatedTeam) {
         declareVictory(getOpposingTeam(defeatedTeam), defeatedTeam, "elimination");
       }
       return;
     }
 
-    setStatus(`${damage} de daño ${attackRange === "melee" ? "cercano" : "a distancia"} aplicado`);
+    const singleAttackDesc = `${damage} de daño ${attackRange === "melee" ? "cercano" : "a distancia"} aplicado`;
+    setStatus(singleAttackDesc);
+    addLogEntry("attack", singleAttackDesc, battleTurnTeam, "attack", battleTurnNumber);
     setAttackedUnitIds((previous) => (previous.includes(attacker.id) ? previous : [...previous, attacker.id]));
     setSelectedUnitId(attacker.id);
     clearAttackTargeting();
@@ -1765,6 +1935,7 @@ export default function App({ user }: AppProps) {
       setBattlePhase("attack");
       clearMovementRoute();
       setStatus(`Fase de ataque del bando ${formatTeam(battleTurnTeam)}`);
+      addLogEntry("movement", "Sin movimientos", battleTurnTeam, "movement", battleTurnNumber);
       return;
     }
 
@@ -1806,6 +1977,7 @@ export default function App({ user }: AppProps) {
     setIsMovementAnimating(false);
     setBattlePhase("attack");
     setStatus(`Fase de ataque del bando ${formatTeam(battleTurnTeam)}`);
+    addLogEntry("movement", `${routesToMove.length} ${routesToMove.length === 1 ? "unidad movida" : "unidades movidas"}`, battleTurnTeam, "movement", battleTurnNumber);
   }
 
   function animateUnitRoute(route: PendingMovementRoute) {
@@ -2531,36 +2703,7 @@ export default function App({ user }: AppProps) {
     if (markAsSaved) lastSavedUserLibraryRef.current = JSON.stringify(library);
   }
 
-  async function savePendingCloudItems() {
-    if (!pendingCloudSave) return;
 
-    const nextLibrary = mergeUserLibraries(pendingCloudSave.cloudLibrary, pendingCloudSave.missingLibrary);
-    setStatus("Guardando datos locales en la nube...");
-    setIsUserLibraryReady(false);
-    applyUserLibrary(nextLibrary, false);
-
-    try {
-      await saveUserLibrary(user.uid, nextLibrary);
-      lastSavedUserLibraryRef.current = JSON.stringify(nextLibrary);
-      setPendingCloudSave(null);
-      setIsUserLibraryReady(true);
-      setStatus("Datos locales guardados en la nube");
-    } catch (error) {
-      console.error("No se pudieron guardar los datos locales en Firestore", error);
-      lastSavedUserLibraryRef.current = "";
-      setIsUserLibraryReady(true);
-      setStatus("No se pudieron guardar los datos locales en la nube");
-    }
-  }
-
-  function discardPendingCloudItems() {
-    if (!pendingCloudSave) return;
-
-    applyUserLibrary(pendingCloudSave.cloudLibrary, true);
-    setPendingCloudSave(null);
-    setIsUserLibraryReady(true);
-    setStatus("Usando la biblioteca guardada en la nube");
-  }
 
   async function closeSession() {
     if (!auth) {
@@ -2669,7 +2812,7 @@ export default function App({ user }: AppProps) {
                         {language === "es" ? "AR" : l("Armadura")}
                       </span>
                       <span className="statLine">
-                        {l("Daño")} {token.damage} · {l("Alcance")} {token.aim}
+                        {l("Daño")} {token.useDice ? `${token.diceCount}d${token.diceFaces}` : token.damage} · {l("Alcance")} {token.aim}
                       </span>
                       <span className="statLine">
                         {l("Puntería")} {token.accuracy ?? 100}%
@@ -2959,6 +3102,11 @@ export default function App({ user }: AppProps) {
             )}
           </div>
           <div className="topBarActions">
+            {(isBattleStarted || battleLog.length > 0) && (
+              <button className="battleLogTab" onClick={() => setIsBattleLogOpen(true)}>
+                {l("Log de batalla")} ({battleLog.length})
+              </button>
+            )}
             <button className="primary" disabled={isSavingBattle} onClick={() => void saveCurrentBattle()}>
               {isSavingBattle ? l("Guardando...") : l("Guardar batalla")}
             </button>
@@ -3625,8 +3773,7 @@ export default function App({ user }: AppProps) {
               {tokens.length === 0 && <p className="emptyText">{l("No hay tokens creados.")}</p>}
               {tokens.map((token) => (
                 <div
-                  className={`listItem tokenCard ${selectedTokenId === token.id ? "selected" : ""}`}
-                  draggable
+                  className={`listItem tokenCard ${selectedTokenId === token.id ? "selected" : ""} ${dragPayload?.kind === "token" && dragPayload.tokenId === token.id ? "draggingSource" : ""}`}
                   key={token.id}
                   role="button"
                   tabIndex={0}
@@ -3640,11 +3787,9 @@ export default function App({ user }: AppProps) {
                       setMode("tokens");
                     }
                   }}
-                  onDragEnd={finishDrag}
-                  onDragStart={(event) => {
-                      event.dataTransfer.effectAllowed = "copy";
-                      event.dataTransfer.setData("text/plain", token.id);
-                      setTransparentDragImage(event);
+                  onMouseDown={(event) => {
+                      if (event.button !== 0) return;
+                      event.preventDefault();
                       startDrag({ kind: "token", tokenId: token.id });
                     }}
                 >
@@ -3657,7 +3802,7 @@ export default function App({ user }: AppProps) {
                     {language === "es" ? "AR" : l("Armadura")}
                   </span>
                   <span className="statLine">
-                    {l("Daño")} {token.damage} · {l("Alcance")} {token.aim}
+                    {l("Daño")} {token.useDice ? `${token.diceCount}d${token.diceFaces}` : token.damage} · {l("Alcance")} {token.aim}
                   </span>
                   <span className="statLine">
                     {l("Puntería")} {token.accuracy ?? 100}%
@@ -3684,19 +3829,16 @@ export default function App({ user }: AppProps) {
             <div className="listStack">
               {savedUnits.length === 0 && <p className="emptyText">{l("Guarda una unidad desde el modal de una unidad colocada.")}</p>}
               {savedUnits.map((unit) => (
-                <div className={`listItem unitLibraryCard ${selectedSavedUnitId === unit.id ? "selected" : ""}`} key={unit.id}>
+                <div className={`listItem unitLibraryCard ${selectedSavedUnitId === unit.id ? "selected" : ""} ${dragPayload?.kind === "savedUnit" && dragPayload.unitId === unit.id ? "draggingSource" : ""}`} key={unit.id}>
                   <button
                     className="libraryDragArea"
-                    draggable
                     onClick={() => {
                       setSelectedSavedUnitId(unit.id);
                       setMode("units");
                     }}
-                    onDragEnd={finishDrag}
-                    onDragStart={(event) => {
-                      event.dataTransfer.effectAllowed = "copy";
-                      event.dataTransfer.setData("text/plain", unit.id);
-                      setTransparentDragImage(event);
+                    onMouseDown={(event) => {
+                      if (event.button !== 0) return;
+                      event.preventDefault();
                       startDrag({ kind: "savedUnit", unitId: unit.id });
                     }}
                   >
@@ -3938,75 +4080,51 @@ export default function App({ user }: AppProps) {
         </div>
       )}
 
-      {pendingCloudSave && (
-        <div className="modalBackdrop">
-          <div className="modalPanel cloudSyncModal" onMouseDown={(event) => event.stopPropagation()}>
+      {isBattleLogOpen && (
+        <div className="modalBackdrop" onMouseDown={() => setIsBattleLogOpen(false)}>
+          <div className="modalPanel battleLogModal" onMouseDown={(event) => event.stopPropagation()}>
             <div className="modalHeader">
-              <h2>{l("Datos locales sin guardar")}</h2>
-            </div>
-            <p className="warningText">
-              {l("Hay tokens, unidades o naciones de este dispositivo que no estan en la nube. Puedes guardarlos ahora o continuar usando solo la biblioteca remota.")}
-            </p>
-
-            <div className="cloudSyncSections">
-              <section className="cloudSyncSection">
-                <h3>{l("Tokens")}</h3>
-                {pendingCloudSave.missingLibrary.tokens.length === 0 ? (
-                  <p className="emptyText">{l("No hay tokens locales pendientes.")}</p>
-                ) : (
-                  <ul>
-                    {pendingCloudSave.missingLibrary.tokens.map((token) => (
-                      <li key={token.id}>
-                        <strong>{token.nameToken}</strong>
-                        <span>{formatTokenType(token.typeToken)}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-
-              <section className="cloudSyncSection">
-                <h3>{l("Unidades")}</h3>
-                {pendingCloudSave.missingLibrary.savedUnits.length === 0 ? (
-                  <p className="emptyText">{l("No hay unidades locales pendientes.")}</p>
-                ) : (
-                  <ul>
-                    {pendingCloudSave.missingLibrary.savedUnits.map((unit) => (
-                      <li key={unit.id}>
-                        <strong>{l("Unidad")} {unit.sizeX}x{unit.sizeY}</strong>
-                        <span>{unit.tokens.length} tokens</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-
-              <section className="cloudSyncSection">
-                <h3>{l("Naciones")}</h3>
-                {pendingCloudSave.missingLibrary.nations.length === 0 ? (
-                  <p className="emptyText">{l("No hay naciones locales pendientes.")}</p>
-                ) : (
-                  <ul>
-                    {pendingCloudSave.missingLibrary.nations.map((nation) => (
-                      <li key={nation.id}>
-                        <strong>{nation.name}</strong>
-                        <span>{nation.icon ? l("Con icono") : l("Sin icono")}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
+              <h2>{l("Log de batalla")}</h2>
+              <div className="battleLogActions">
+                <button onClick={exportBattleLogToPdf}>{l("Exportar a PDF")}</button>
+                <button onClick={() => setIsBattleLogOpen(false)}>{l("Cerrar")}</button>
+              </div>
             </div>
 
-            <div className="buttonRow">
-              <button className="primary" onClick={() => void savePendingCloudItems()}>
-                {l("Guardar en la nube")}
-              </button>
-              <button onClick={discardPendingCloudItems}>{l("Usar solo la nube")}</button>
-            </div>
+            {battleLog.length === 0 ? (
+              <p className="emptyText">{l("No hay entradas en el log.")}</p>
+            ) : (
+              <div className="battleLogList">
+                {battleLog.map((entry) => (
+                  <div key={entry.id} className={`battleLogEntry battleLogEntry--${entry.team}`}>
+                    <div className="battleLogEntryHeader" onClick={() => setExpandedLogEntryId(expandedLogEntryId === entry.id ? null : entry.id)}>
+                      <span className={`battleLogTeamBadge battleLogTeamBadge--${entry.team}`}>
+                        {formatTeam(entry.team)}
+                      </span>
+                      <span className="battleLogTurn">{l("Turno")} {entry.turn}</span>
+                      <span className="battleLogAction">{formatLogAction(entry.action, l)}</span>
+                      <span className="battleLogDesc">{translateStatus(entry.description, language)}</span>
+                      <span className="battleLogTime">{new Date(entry.timestamp).toLocaleTimeString()}</span>
+                      {entry.snapshot && (
+                        <button className="battleLogExpandBtn" onClick={(e) => { e.stopPropagation(); setExpandedLogEntryId(expandedLogEntryId === entry.id ? null : entry.id); }}>
+                          {expandedLogEntryId === entry.id ? l("Ocultar escenario") : l("Ver escenario")}
+                        </button>
+                      )}
+                    </div>
+                    {expandedLogEntryId === entry.id && entry.snapshot && (
+                      <div className="battleLogSnapshot">
+                        <BattleSnapshotView snapshot={entry.snapshot} />
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
+
+
 
       {isBattleStartModalOpen && (
         <div className="modalBackdrop" onMouseDown={() => setIsBattleStartModalOpen(false)}>
@@ -4083,6 +4201,7 @@ export default function App({ user }: AppProps) {
           <div className="modalPanel" onMouseDown={(event) => event.stopPropagation()}>
             <div className="modalHeader">
               <h2>{l("Crear token")}</h2>
+              <button onClick={() => setTokenForm(randomTokenForm())}>{l("Aleatorio")}</button>
               <button onClick={() => setIsTokenCreatorOpen(false)}>{l("Cerrar")}</button>
             </div>
             <TokenForm form={tokenForm} language={language} nations={nations} onChange={setTokenForm} />
@@ -4521,34 +4640,26 @@ export default function App({ user }: AppProps) {
   );
 }
 
-function getMissingLocalLibrary(localLibrary: UserLibraryData, cloudLibrary: UserLibraryData): UserLibraryData {
-  return {
-    tokens: getMissingById(localLibrary.tokens, cloudLibrary.tokens),
-    savedUnits: getMissingById(localLibrary.savedUnits, cloudLibrary.savedUnits),
-    nations: getMissingById(localLibrary.nations, cloudLibrary.nations),
-  };
+function mergeLibraries(cloud: UserLibraryData, local: UserLibraryData): UserLibraryData {
+  const mergedTokens = mergeById(cloud.tokens, local.tokens);
+  const mergedSavedUnits = mergeById(cloud.savedUnits, local.savedUnits);
+  const mergedNations = mergeById(cloud.nations, local.nations);
+
+  if (
+    mergedTokens.length === cloud.tokens.length &&
+    mergedSavedUnits.length === cloud.savedUnits.length &&
+    mergedNations.length === cloud.nations.length
+  ) {
+    return cloud;
+  }
+
+  return { tokens: mergedTokens, savedUnits: mergedSavedUnits, nations: mergedNations };
 }
 
-function getMissingById<T extends { id: string }>(localItems: T[], cloudItems: T[]) {
-  const cloudIds = new Set(cloudItems.map((item) => item.id));
-  return localItems.filter((item) => !cloudIds.has(item.id));
-}
-
-function mergeUserLibraries(cloudLibrary: UserLibraryData, missingLibrary: UserLibraryData): UserLibraryData {
-  return {
-    tokens: mergeItemsById(cloudLibrary.tokens, missingLibrary.tokens),
-    savedUnits: mergeItemsById(cloudLibrary.savedUnits, missingLibrary.savedUnits),
-    nations: mergeItemsById(cloudLibrary.nations, missingLibrary.nations),
-  };
-}
-
-function mergeItemsById<T extends { id: string }>(baseItems: T[], itemsToAdd: T[]) {
-  const baseIds = new Set(baseItems.map((item) => item.id));
-  return [...baseItems, ...itemsToAdd.filter((item) => !baseIds.has(item.id))];
-}
-
-function hasLibraryItems(library: UserLibraryData) {
-  return library.tokens.length > 0 || library.savedUnits.length > 0 || library.nations.length > 0;
+function mergeById<T extends { id: string }>(base: T[], extra: T[]): T[] {
+  const ids = new Set(base.map((item) => item.id));
+  const missing = extra.filter((item) => !ids.has(item.id));
+  return missing.length === 0 ? base : [...base, ...missing];
 }
 
 function createEmptyNationForm(): NationFormData {
@@ -4695,22 +4806,33 @@ function TokenForm({
             onChange={(event) => update("baseArmorDurability", event.target.value)}
           />
         </label>
-        {includeCurrentValues && (
-          <label>
-            {l("Durabilidad actual")}
-            <input
-              value={form.currentArmorDurability}
-              inputMode="numeric"
-              onChange={(event) => update("currentArmorDurability", event.target.value)}
-            />
-          </label>
-        )}
       </div>
-      <div className="twoColumns">
+      <label className="diceToggle">
+        <input
+          type="checkbox"
+          checked={form.useDice === "true"}
+          onChange={(event) => update("useDice", event.target.checked ? "true" : "false")}
+        />
+        {l("Usar dados")}
+      </label>
+      {form.useDice === "true" ? (
+        <div className="twoColumns">
+          <label>
+            {l("Cantidad de dados")}
+            <input value={form.diceCount} inputMode="numeric" onChange={(event) => update("diceCount", event.target.value)} />
+          </label>
+          <label>
+            {l("Caras por dado")}
+            <input value={form.diceFaces} inputMode="numeric" onChange={(event) => update("diceFaces", event.target.value)} />
+          </label>
+        </div>
+      ) : (
         <label>
           {l("Daño")}
           <input value={form.damage} inputMode="numeric" onChange={(event) => update("damage", event.target.value)} />
         </label>
+      )}
+      <div className="twoColumns">
         <label>
           {l("Alcance")}
           <input value={form.aim} inputMode="numeric" onChange={(event) => update("aim", event.target.value)} />
@@ -5099,7 +5221,7 @@ function getAttackContributions(attackers: UnitData[], target: UnitData): GroupA
 
     const staminaMultiplier = getStaminaCombatMultiplier(attacker);
     const damage =
-      (range === "melee" ? getUnitMeleeDamage(attacker, summary) : summary.rangedDamage) * staminaMultiplier;
+      (range === "melee" ? getUnitMeleeDamageEstimate(attacker, summary) : summary.rangedDamage) * staminaMultiplier;
     return damage > 0 ? [{ unit: attacker, range, damage }] : [];
   });
 }
@@ -5114,9 +5236,12 @@ function rollAttackDamage(unit: UnitData, range: "melee" | "ranged") {
     }
     const accuracy = clamp((token.accuracy ?? 100) * staminaMultiplier, 0, 100);
     const didHit = Math.random() * 100 < accuracy;
-    const damage = range === "melee" && token.typeToken === "ARQUERO"
-      ? token.damage * RANGED_OUT_OF_AMMO_DAMAGE_MULTIPLIER
+    const baseDamage = token.useDice
+      ? rollDice(token.diceCount, token.diceFaces)
       : token.damage;
+    const damage = range === "melee" && token.typeToken === "ARQUERO"
+      ? baseDamage * RANGED_OUT_OF_AMMO_DAMAGE_MULTIPLIER
+      : baseDamage;
     return didHit ? totalDamage + damage * staminaMultiplier : totalDamage;
   }, 0);
 }
@@ -5241,7 +5366,7 @@ function getArmorMitigatedDamage(unit: UnitData, damage: number) {
   if (damage <= 0) return 0;
 
   const livingArmoredTokens = unit.tokens.filter(
-    (token) => token.currentLife > 0 && token.currentArmor > 0 && token.currentArmorDurability > 0,
+    (token) => token.currentLife > 0 && token.currentArmor > 0 && token.baseArmorDurability > 0,
   );
   const totalBaseLife = livingArmoredTokens.reduce((total, token) => total + token.baseLife, 0);
   const totalArmor = livingArmoredTokens.reduce((total, token) => total + token.currentArmor, 0);
@@ -5256,17 +5381,17 @@ function consumeArmorDurability(tokens: TokenData[], damage: number) {
 
   let wasConsumed = false;
   return tokens.map((token) => {
-    if (wasConsumed || token.currentLife <= 0 || token.currentArmor <= 0 || token.currentArmorDurability <= 0) {
+    if (wasConsumed || token.currentLife <= 0 || token.currentArmor <= 0 || token.baseArmorDurability <= 0) {
       return token;
     }
 
     wasConsumed = true;
-    const currentArmorDurability = Math.max(0, token.currentArmorDurability - 1);
+    const nextDurability = Math.max(0, token.baseArmorDurability - 1);
 
     return {
       ...token,
-      currentArmorDurability,
-      currentArmor: currentArmorDurability <= 0 ? 0 : token.currentArmor,
+      baseArmorDurability: nextDurability,
+      currentArmor: nextDurability <= 0 ? 0 : token.currentArmor,
     };
   });
 }
@@ -5349,6 +5474,15 @@ function hasRangedAmmo(unit: Pick<UnitData, "currentAmmo" | "maxAmmo" | "tokens"
 }
 
 function getUnitMeleeDamage(unit: UnitData, summary: ReturnType<typeof summarizeTokens>) {
+  const outOfAmmoRangedDamage =
+    hasRangedTokens(unit) && !hasRangedAmmo(unit)
+      ? summary.rangedDamage * RANGED_OUT_OF_AMMO_DAMAGE_MULTIPLIER
+      : 0;
+
+  return summary.meleeDamage + outOfAmmoRangedDamage;
+}
+
+function getUnitMeleeDamageEstimate(unit: UnitData, summary: ReturnType<typeof summarizeTokens>) {
   const outOfAmmoRangedDamage =
     hasRangedTokens(unit) && !hasRangedAmmo(unit)
       ? summary.rangedDamage * RANGED_OUT_OF_AMMO_DAMAGE_MULTIPLIER
@@ -5929,6 +6063,82 @@ function formatTeam(team: Team) {
   return team === "blue" ? "Azul" : "Verde";
 }
 
+function formatLogAction(action: BattleLogAction, l: (s: string) => string): string {
+  switch (action) {
+    case "initial_position": return l("Posición inicial");
+    case "battle_start": return l("Batalla iniciada");
+    case "turn_start": return l("Inicio de turno");
+    case "movement": return l("Movimiento");
+    case "attack": return l("Ataque");
+    case "surrender": return l("Rendición");
+    case "victory": return l("Victoria");
+    default: return action;
+  }
+}
+
+function renderSnapshotToHtml(snapshot: BattleSnapshot): string {
+  const cellSize = 6;
+  const width = snapshot.gridWidth * cellSize;
+  const height = snapshot.gridHeight * cellSize;
+
+  let gridLines = "";
+  for (let x = 0; x <= snapshot.gridWidth; x++) {
+    gridLines += `<line x1="${x * cellSize}" y1="0" x2="${x * cellSize}" y2="${height}" stroke="rgba(52,67,77,0.35)" stroke-width="0.3"/>`;
+  }
+  for (let y = 0; y <= snapshot.gridHeight; y++) {
+    gridLines += `<line x1="0" y1="${y * cellSize}" x2="${width}" y2="${y * cellSize}" stroke="rgba(52,67,77,0.35)" stroke-width="0.3"/>`;
+  }
+
+  const unitRects = snapshot.boardUnits.map((unit) => {
+    const color = unit.team === "blue" ? "#2f6f8f" : "#2e8a57";
+    const x = unit.originCellX * cellSize;
+    const y = unit.originCellY * cellSize;
+    const w = unit.sizeX * cellSize;
+    const h = unit.sizeY * cellSize;
+    return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${color}" opacity="0.7" stroke="#fff" stroke-width="0.5"/>`;
+  }).join("");
+
+  return `<svg width="${Math.min(width, 400)}" height="${Math.min(height, 400)}" viewBox="0 0 ${width} ${height}" style="border:1px solid #ccc;border-radius:4px;"><rect width="${width}" height="${height}" fill="#c8d6c0"/>${gridLines}${unitRects}</svg>`;
+}
+
+function BattleSnapshotView({ snapshot }: { snapshot: BattleSnapshot }) {
+  const cellSize = 6;
+  const width = snapshot.gridWidth * cellSize;
+  const height = snapshot.gridHeight * cellSize;
+  const svgWidth = Math.min(width, 400);
+  const svgHeight = Math.min(height, 400);
+
+  const verticalLines: React.ReactNode[] = [];
+  for (let x = 0; x <= snapshot.gridWidth; x++) {
+    verticalLines.push(<line key={`v${x}`} x1={x * cellSize} y1={0} x2={x * cellSize} y2={height} stroke="rgba(52,67,77,0.35)" strokeWidth={0.3} />);
+  }
+  const horizontalLines: React.ReactNode[] = [];
+  for (let y = 0; y <= snapshot.gridHeight; y++) {
+    horizontalLines.push(<line key={`h${y}`} x1={0} y1={y * cellSize} x2={width} y2={y * cellSize} stroke="rgba(52,67,77,0.35)" strokeWidth={0.3} />);
+  }
+
+  return (
+    <svg width={svgWidth} height={svgHeight} viewBox={`0 0 ${width} ${height}`} className="battleSnapshotSvg">
+      <rect x={0} y={0} width={width} height={height} fill="#c8d6c0" />
+      {verticalLines}
+      {horizontalLines}
+      {snapshot.boardUnits.map((unit) => (
+        <rect
+          key={unit.id}
+          x={unit.originCellX * cellSize}
+          y={unit.originCellY * cellSize}
+          width={unit.sizeX * cellSize}
+          height={unit.sizeY * cellSize}
+          fill={unit.team === "blue" ? "#2f6f8f" : "#2e8a57"}
+          opacity={0.7}
+          stroke="#fff"
+          strokeWidth={0.5}
+        />
+      ))}
+    </svg>
+  );
+}
+
 function formatTokenType(type: TokenType) {
   if (getInitialLanguage() === "en") {
     const labels: Record<TokenType, string> = {
@@ -5978,7 +6188,12 @@ function setTransparentDragImage(event: DragEvent<HTMLElement>) {
   const canvas = document.createElement("canvas");
   canvas.width = 1;
   canvas.height = 1;
+  canvas.style.position = "fixed";
+  canvas.style.left = "-9999px";
+  canvas.style.top = "-9999px";
+  document.body.appendChild(canvas);
   event.dataTransfer.setDragImage(canvas, 0, 0);
+  requestAnimationFrame(() => canvas.remove());
 }
 
 function modeLabel(mode: Mode) {

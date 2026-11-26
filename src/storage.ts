@@ -69,6 +69,8 @@ export type BattleData = {
   pendingAttackTargets?: BattlePendingAttackTarget[];
   battleInitialTeamTokenCounts?: Record<Team, number>;
   appliedTeamMoraleLossThresholds?: Record<Team, number[]>;
+  battleLog?: unknown[];
+  battleTurnNumber?: number;
 };
 
 export type BattleBackgroundImageMode = "default" | "custom" | "none";
@@ -397,23 +399,23 @@ function normalizeToken(token: Partial<TokenData>): TokenData {
   const currentArmor = getFiniteNumber(token.currentArmor, baseArmor);
   const defaultBaseArmorDurability = baseArmor > 0 ? 1 : 0;
   const baseArmorDurability = getFiniteNumber(token.baseArmorDurability, defaultBaseArmorDurability);
-  const currentArmorDurability = getFiniteNumber(token.currentArmorDurability, currentArmor > 0 ? baseArmorDurability : 0);
-
   return {
     id: typeof token.id === "string" && token.id ? token.id : crypto.randomUUID(),
     nameToken: typeof token.nameToken === "string" ? token.nameToken : "Token",
     baseLife: getFiniteNumber(token.baseLife, 1),
     currentLife: getFiniteNumber(token.currentLife, getFiniteNumber(token.baseLife, 1)),
     baseArmor,
-    currentArmor: currentArmorDurability > 0 ? currentArmor : 0,
+    currentArmor: baseArmorDurability > 0 ? currentArmor : 0,
     baseArmorDurability,
-    currentArmorDurability,
     damage: getFiniteNumber(token.damage, 0),
+    useDice: Boolean(token.useDice),
+    diceCount: getFiniteNumber(token.diceCount, 0),
+    diceFaces: getFiniteNumber(token.diceFaces, 0),
     aim: getFiniteNumber(token.aim, 0),
     accuracy: clampNumber(getFiniteNumber(token.accuracy, 100), 0, 100),
     typeToken: token.typeToken === "ESPADACHIN" ? "ESPADACHIN" : "ARQUERO",
-    nationId: typeof token.nationId === "string" ? token.nationId : undefined,
-    nationEraId: typeof token.nationEraId === "string" ? token.nationEraId : undefined,
+    nationId: typeof token.nationId === "string" ? token.nationId : null,
+    nationEraId: typeof token.nationEraId === "string" ? token.nationEraId : null,
     isEditedInUnit: Boolean(token.isEditedInUnit),
   };
 }

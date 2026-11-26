@@ -37,13 +37,30 @@ export function cloneToken(token: TokenData): TokenData {
   return { ...token };
 }
 
+export function rollDice(count: number, faces: number): number {
+  let total = 0;
+  for (let i = 0; i < count; i += 1) {
+    total += Math.floor(Math.random() * faces) + 1;
+  }
+  return total;
+}
+
+export function getTokenDamageValue(token: TokenData): number {
+  if (token.useDice) {
+    return token.diceCount * ((token.diceFaces + 1) / 2);
+  }
+  return token.damage;
+}
+
 export function createTokenFromForm(form: TokenFormData): TokenData | null {
   const baseLife = parseNumber(form.baseLife);
   const currentLife = parseNumber(form.currentLife || form.baseLife);
   const baseArmor = parseNumber(form.baseArmor);
   const currentArmor = parseNumber(form.currentArmor || form.baseArmor);
   const baseArmorDurability = parseNumber(form.baseArmorDurability);
-  const currentArmorDurability = parseNumber(form.currentArmorDurability || form.baseArmorDurability);
+  const useDice = form.useDice === "true";
+  const diceCount = parseNumber(form.diceCount) ?? 0;
+  const diceFaces = parseNumber(form.diceFaces) ?? 0;
   const damage = parseNumber(form.damage);
   const aim = parseNumber(form.aim);
   const accuracy = parseNumber(form.accuracy);
@@ -55,8 +72,6 @@ export function createTokenFromForm(form: TokenFormData): TokenData | null {
     baseArmor === null ||
     currentArmor === null ||
     baseArmorDurability === null ||
-    currentArmorDurability === null ||
-    damage === null ||
     aim === null ||
     accuracy === null ||
     baseLife < 0 ||
@@ -64,14 +79,19 @@ export function createTokenFromForm(form: TokenFormData): TokenData | null {
     baseArmor < 0 ||
     currentArmor < 0 ||
     baseArmorDurability < 0 ||
-    currentArmorDurability < 0 ||
-    damage < 0 ||
+
     aim < 0 ||
     aim > 100 ||
     accuracy < 0 ||
     accuracy > 100
   ) {
     return null;
+  }
+
+  if (useDice) {
+    if (diceCount < 1 || diceFaces < 2) return null;
+  } else {
+    if (damage === null || damage < 0) return null;
   }
 
   return {
@@ -82,8 +102,10 @@ export function createTokenFromForm(form: TokenFormData): TokenData | null {
     baseArmor,
     currentArmor,
     baseArmorDurability,
-    currentArmorDurability,
-    damage,
+    damage: damage ?? 0,
+    useDice,
+    diceCount,
+    diceFaces,
     aim,
     accuracy,
     typeToken: form.typeToken,
@@ -101,8 +123,10 @@ export function tokenToForm(token: TokenData): TokenFormData {
     baseArmor: String(token.baseArmor),
     currentArmor: String(token.currentArmor),
     baseArmorDurability: String(token.baseArmorDurability ?? (token.baseArmor > 0 ? 1 : 0)),
-    currentArmorDurability: String(token.currentArmorDurability ?? (token.currentArmor > 0 ? 1 : 0)),
     damage: String(token.damage),
+    useDice: String(token.useDice ?? false),
+    diceCount: String(token.diceCount ?? 0),
+    diceFaces: String(token.diceFaces ?? 0),
     aim: String(token.aim),
     accuracy: String(token.accuracy),
     typeToken: token.typeToken,
@@ -216,17 +240,20 @@ export function summarizeTokens(tokens: TokenData[], typeFilter: "TODOS" | Token
   const visibleTokens = typeFilter === "TODOS" ? tokens : tokens.filter((token) => token.typeToken === typeFilter);
 
   return visibleTokens.reduce(
-    (total, token) => ({
-      life: total.life + token.currentLife,
-      armor: total.armor + token.currentArmor,
-      damage: total.damage + token.damage,
-      aim: total.aim + token.aim,
-      rangedDamage: total.rangedDamage + (token.typeToken === "ARQUERO" ? token.damage : 0),
-      meleeDamage: total.meleeDamage + (token.typeToken === "ESPADACHIN" ? token.damage : 0),
-      rangedAim: total.rangedAim + (token.typeToken === "ARQUERO" ? token.aim : 0),
-      meleeAim: total.meleeAim + (token.typeToken === "ESPADACHIN" ? token.aim : 0),
-      count: total.count + 1,
-    }),
+    (total, token) => {
+      const effectiveDamage = getTokenDamageValue(token);
+      return {
+        life: total.life + token.currentLife,
+        armor: total.armor + token.currentArmor,
+        damage: total.damage + effectiveDamage,
+        aim: total.aim + token.aim,
+        rangedDamage: total.rangedDamage + (token.typeToken === "ARQUERO" ? effectiveDamage : 0),
+        meleeDamage: total.meleeDamage + (token.typeToken === "ESPADACHIN" ? effectiveDamage : 0),
+        rangedAim: total.rangedAim + (token.typeToken === "ARQUERO" ? token.aim : 0),
+        meleeAim: total.meleeAim + (token.typeToken === "ESPADACHIN" ? token.aim : 0),
+        count: total.count + 1,
+      };
+    },
     { life: 0, armor: 0, damage: 0, aim: 0, rangedDamage: 0, meleeDamage: 0, rangedAim: 0, meleeAim: 0, count: 0 },
   );
 }

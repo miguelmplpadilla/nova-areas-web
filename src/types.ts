@@ -14,13 +14,15 @@ export interface TokenData {
   baseArmor: number;
   currentArmor: number;
   baseArmorDurability: number;
-  currentArmorDurability: number;
   damage: number;
+  useDice: boolean;
+  diceCount: number;
+  diceFaces: number;
   aim: number;
   accuracy: number;
   typeToken: TokenType;
-  nationId?: string;
-  nationEraId?: string;
+  nationId: string | null;
+  nationEraId: string | null;
   isEditedInUnit: boolean;
 }
 
@@ -88,8 +90,10 @@ export interface TokenFormData {
   baseArmor: string;
   currentArmor: string;
   baseArmorDurability: string;
-  currentArmorDurability: string;
   damage: string;
+  useDice: string;
+  diceCount: string;
+  diceFaces: string;
   aim: string;
   accuracy: string;
   typeToken: TokenType;
