@@ -62,6 +62,7 @@ import type {
   UnitData,
 } from "./types";
 import defaultBackgroundImage from "./Images/DefaultBackgorund.jpg";
+import { SkinCreator } from "./SkinCreator";
 
 const emptyTokenForm: TokenFormData = {
   nameToken: "",
@@ -148,7 +149,7 @@ type DragPayload =
   | { kind: "boardUnit"; unitId: string };
 
 type RightPanel = "tokens" | "units" | "nations";
-type AppScreen = "home" | "game";
+type AppScreen = "home" | "game" | "skins";
 
 type NationFormData = {
   name: string;
@@ -2734,6 +2735,10 @@ export default function App({ user }: AppProps) {
   const rulerBadgePosition =
     rulerCursorPosition ?? (rulerEnd ? getCellCenter(rulerEnd, grid) : null);
 
+  if (appScreen === "skins") {
+    return <SkinCreator l={l} userId={user.uid} onBack={() => setAppScreen("home")} />;
+  }
+
   return (
     <main className={appScreen === "home" ? "homeShell" : "appShell"}>
       {appScreen === "home" ? (
@@ -2749,6 +2754,9 @@ export default function App({ user }: AppProps) {
               </button>
               <button disabled={isLoadingBattles} onClick={() => void openBattleList()}>
                 {l("Cargar batalla")}
+              </button>
+              <button onClick={() => setAppScreen("skins")}>
+                {l("Creador de skins")}
               </button>
               <button className={rightPanel === "tokens" ? "selected" : ""} onClick={() => setRightPanel("tokens")}>
                 {l("Lista de tokens")}

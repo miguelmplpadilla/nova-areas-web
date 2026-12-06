@@ -213,6 +213,170 @@ export async function deleteUserBattle(userId: string, battleId: string) {
   }
 }
 
+export type SkinBodyPart = "head" | "neck" | "torso" | "arms" | "legs" | "feet";
+
+export type SkinAccessoryLayer = "front" | "back";
+
+export type SkinAccessoryData = {
+  id: string;
+  bodyPart: SkinBodyPart;
+  name: string;
+  imageFront: string | null;
+  imageFrontPath: string | null;
+  imageBack: string | null;
+  imageBackPath: string | null;
+  armorBonus: number;
+  armorPenalty: number;
+  speedBonus: number;
+  speedPenalty: number;
+};
+
+function getUserSkinAccessoriesCollection(userId: string) {
+  return collection(db!, "users", userId, "skinAccessories");
+}
+
+async function resolveStorageUrl(path: string | null) {
+  if (!path || !cloudStorage) return null;
+
+  try {
+    return await getDownloadURL(ref(cloudStorage, path));
+  } catch {
+    return null;
+  }
+}
+
+export async function listSkinAccessories(userId: string): Promise<SkinAccessoryData[]> {
+  if (!db) throw new Error("Firestore no esta configurado.");
+
+  const accessoriesQuery = query(getUserSkinAccessoriesCollection(userId), orderBy("createdAt", "asc"));
+  const snapshot = await getDocs(accessoriesQuery);
+
+  return Promise.all(
+    snapshot.docs.map(async (accessoryDoc) => {
+      const accessory = normalizeSkinAccessory({ ...accessoryDoc.data(), id: accessoryDoc.id });
+      const [imageFront, imageBack] = await Promise.all([
+        resolveStorageUrl(accessory.imageFrontPath),
+        resolveStorageUrl(accessory.imageBackPath),
+      ]);
+
+      return { ...accessory, imageFront, imageBack };
+    }),
+  );
+}
+
+export type SkinAccessorySaveStage = "config" | "compress" | "upload" | "firestore";
+
+export class SkinAccessorySaveError extends Error {
+  stage: SkinAccessorySaveStage;
+  layer: SkinAccessoryLayer | null;
+  code: string | null;
+  cause: unknown;
+
+  constructor(stage: SkinAccessorySaveStage, cause: unknown, message?: string, layer: SkinAccessoryLayer | null = null) {
+    const code =
+      typeof cause === "object" && cause && "code" in cause && typeof cause.code === "string" ? cause.code : null;
+    const causeMessage = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
+    super(message || causeMessage || "Error desconocido");
+    this.name = "SkinAccessorySaveError";
+    this.stage = stage;
+    this.layer = layer;
+    this.code = code;
+    this.cause = cause;
+  }
+}
+
+async function uploadSkinAccessoryImage(
+  source: string | null,
+  currentPath: string | null,
+  destinationPath: string,
+  layer: SkinAccessoryLayer,
+) {
+  if (!source) return null;
+  if (currentPath && !source.startsWith("data:") && !source.startsWith("blob:")) return currentPath;
+
+  let blob: Blob;
+  try {
+    blob = await compressImageSource(source);
+  } catch (error) {
+    throw new SkinAccessorySaveError("compress", error, undefined, layer);
+  }
+
+  try {
+    await uploadBytes(ref(cloudStorage!, destinationPath), blob, { contentType: blob.type });
+  } catch (error) {
+    throw new SkinAccessorySaveError("upload", error, undefined, layer);
+  }
+
+  return destinationPath;
+}
+
+export async function saveSkinAccessory(userId: string, accessory: SkinAccessoryData): Promise<SkinAccessoryData> {
+  if (!db) throw new SkinAccessorySaveError("config", null, "Firestore no esta configurado.");
+  if (!cloudStorage) throw new SkinAccessorySaveError("config", null, "Firebase Storage no esta configurado.");
+
+  const accessoryId = accessory.id || crypto.randomUUID();
+  const normalized = normalizeSkinAccessory({ ...accessory, id: accessoryId });
+  const basePath = `users/${userId}/skins/accessories/${accessoryId}`;
+  const imageFrontPath = await uploadSkinAccessoryImage(
+    normalized.imageFront,
+    normalized.imageFrontPath,
+    `${basePath}-front.webp`,
+    "front",
+  );
+  const imageBackPath = await uploadSkinAccessoryImage(
+    normalized.imageBack,
+    normalized.imageBackPath,
+    `${basePath}-back.webp`,
+    "back",
+  );
+
+  try {
+    await setDoc(
+      doc(getUserSkinAccessoriesCollection(userId), accessoryId),
+      {
+        bodyPart: normalized.bodyPart,
+        name: normalized.name,
+        imageFrontPath,
+        imageBackPath,
+        armorBonus: normalized.armorBonus,
+        armorPenalty: normalized.armorPenalty,
+        speedBonus: normalized.speedBonus,
+        speedPenalty: normalized.speedPenalty,
+        createdAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+  } catch (error) {
+    throw new SkinAccessorySaveError("firestore", error);
+  }
+
+  return { ...normalized, imageFrontPath, imageBackPath };
+}
+
+function normalizeSkinAccessory(value: unknown): SkinAccessoryData {
+  // "image"/"imagePath" son de la version anterior (una sola imagen): se tratan como capa delantera.
+  const accessory =
+    typeof value === "object" && value
+      ? (value as Partial<SkinAccessoryData> & { image?: unknown; imagePath?: unknown })
+      : {};
+  const bodyParts: SkinBodyPart[] = ["head", "neck", "torso", "arms", "legs", "feet"];
+  const getString = (candidate: unknown) => (typeof candidate === "string" && candidate ? candidate : null);
+
+  return {
+    id: typeof accessory.id === "string" ? accessory.id : "",
+    bodyPart: bodyParts.includes(accessory.bodyPart as SkinBodyPart) ? (accessory.bodyPart as SkinBodyPart) : "head",
+    name: typeof accessory.name === "string" ? accessory.name : "",
+    imageFront: getString(accessory.imageFront) ?? getString(accessory.image),
+    imageFrontPath: getString(accessory.imageFrontPath) ?? getString(accessory.imagePath),
+    imageBack: getString(accessory.imageBack),
+    imageBackPath: getString(accessory.imageBackPath),
+    armorBonus: Math.max(0, getFiniteNumber(accessory.armorBonus, 0)),
+    armorPenalty: Math.max(0, getFiniteNumber(accessory.armorPenalty, 0)),
+    speedBonus: Math.max(0, getFiniteNumber(accessory.speedBonus, 0)),
+    speedPenalty: Math.max(0, getFiniteNumber(accessory.speedPenalty, 0)),
+  };
+}
+
 export function loadTeamNations(userId?: string): Record<Team, TeamNationSelection> {
   return normalizeTeamNations(readJson<Partial<Record<Team, string>>>(getStorageKey(TEAM_NATIONS_KEY, userId), {}));
 }
