@@ -2,11 +2,21 @@ import { useEffect, useState } from "react";
 import mannequinBackgroundImage from "./Images/SkinMannequin.png";
 import mannequinCutoutImage from "./Images/SkinMannequinCutout.png";
 import {
+  AccessoryPlacementModal,
+  AccessoryThumb,
+  getAccessoryTransformStyle,
+  type AccessoryTransform,
+} from "./SkinAccessoryPlacement";
+import { SkinAccessoryVariantPicker } from "./SkinAccessoryVariantPicker";
+import {
   listSkinAccessories,
   saveSkinAccessory,
+  saveSkinAccessoryVariant,
   SkinAccessorySaveError,
   type SkinAccessoryData,
   type SkinAccessoryLayer,
+  type SkinAccessoryLook,
+  type SkinAccessoryVariantData,
   type SkinBodyPart,
 } from "./storage";
 
@@ -24,6 +34,9 @@ type AccessoryForm = {
   armorPenalty: string;
   speedBonus: string;
   speedPenalty: string;
+  offsetX: number;
+  offsetY: number;
+  scale: number;
 };
 
 const emptyAccessoryForm: AccessoryForm = {
@@ -34,12 +47,55 @@ const emptyAccessoryForm: AccessoryForm = {
   armorPenalty: "0",
   speedBonus: "0",
   speedPenalty: "0",
+  offsetX: 0,
+  offsetY: 0,
+  scale: 1,
 };
 
 function parseStat(value: string) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
 }
+
+function lookToForm(look: SkinAccessoryLook): AccessoryForm {
+  return {
+    name: look.name,
+    imageFront: look.imageFront,
+    imageBack: look.imageBack,
+    armorBonus: String(look.armorBonus),
+    armorPenalty: String(look.armorPenalty),
+    speedBonus: String(look.speedBonus),
+    speedPenalty: String(look.speedPenalty),
+    offsetX: look.offsetX,
+    offsetY: look.offsetY,
+    scale: look.scale,
+  };
+}
+
+// `previous` es lo que se esta editando: si una imagen no ha cambiado se reutiliza el archivo ya subido.
+function formToLook(form: AccessoryForm, previous: SkinAccessoryLook | null): SkinAccessoryLook {
+  return {
+    name: form.name.trim(),
+    imageFront: form.imageFront,
+    imageFrontPath: previous && form.imageFront === previous.imageFront ? previous.imageFrontPath : null,
+    imageBack: form.imageBack,
+    imageBackPath: previous && form.imageBack === previous.imageBack ? previous.imageBackPath : null,
+    armorBonus: parseStat(form.armorBonus),
+    armorPenalty: parseStat(form.armorPenalty),
+    speedBonus: parseStat(form.speedBonus),
+    speedPenalty: parseStat(form.speedPenalty),
+    offsetX: form.offsetX,
+    offsetY: form.offsetY,
+    scale: form.scale,
+  };
+}
+
+// Que se esta creando/editando en el modal del formulario.
+type FormTarget =
+  | { kind: "accessory"; accessory: SkinAccessoryData | null }
+  | { kind: "variant"; accessory: SkinAccessoryData; variant: SkinAccessoryVariantData | null };
+
+type EquippedAccessory = { accessoryId: string; variantId: string | null };
 
 const SAVE_STAGE_LABELS: Record<SkinAccessorySaveError["stage"], string> = {
   config: "Configuracion de Firebase",
@@ -85,7 +141,7 @@ function describeSaveError(error: unknown, l: (value: string) => string): string
   return [`${l("Detalle")}: ${error instanceof Error ? error.message : String(error)}`];
 }
 
-function formatAccessoryStats(accessory: SkinAccessoryData, l: (value: string) => string) {
+function formatAccessoryStats(accessory: SkinAccessoryLook, l: (value: string) => string) {
   const parts: string[] = [];
   if (accessory.armorBonus) parts.push(`+${accessory.armorBonus} ${l("armadura")}`);
   if (accessory.armorPenalty) parts.push(`-${accessory.armorPenalty} ${l("armadura")}`);
@@ -104,68 +160,14 @@ function skinIcon(name: string) {
   return skinIcons[`./Images/skins/icons/${name}.png`];
 }
 
-type SkinOption = { label: string; icon: string };
-
 // Ordenadas de arriba a abajo segun su posicion en el cuerpo.
-// Las opciones de cada parte aun no se pueden seleccionar.
-const SKIN_BODY_PARTS: { id: SkinBodyPart; label: string; icon: string; options: SkinOption[] }[] = [
-  {
-    id: "head",
-    label: "Cabeza",
-    icon: "part-head",
-    options: [
-      { label: "Pelo", icon: "hair" },
-      { label: "Casco", icon: "helmet" },
-      { label: "Mascara", icon: "mask" },
-    ],
-  },
-  {
-    id: "neck",
-    label: "Cuello",
-    icon: "part-neck",
-    options: [
-      { label: "Collar", icon: "necklace" },
-      { label: "Gorjal", icon: "gorget" },
-    ],
-  },
-  {
-    id: "torso",
-    label: "Torso",
-    icon: "part-torso",
-    options: [
-      { label: "Camiseta", icon: "shirt" },
-      { label: "Armadura", icon: "armor" },
-      { label: "Manto", icon: "cloak" },
-    ],
-  },
-  {
-    id: "arms",
-    label: "Brazos",
-    icon: "part-arms",
-    options: [
-      { label: "Hombreras", icon: "pauldrons" },
-      { label: "Brazales", icon: "bracers" },
-      { label: "Guantes", icon: "gloves" },
-    ],
-  },
-  {
-    id: "legs",
-    label: "Piernas",
-    icon: "part-legs",
-    options: [
-      { label: "Pantalones", icon: "trousers" },
-      { label: "Grebas", icon: "greaves" },
-    ],
-  },
-  {
-    id: "feet",
-    label: "Pies",
-    icon: "part-feet",
-    options: [
-      { label: "Botas", icon: "boots" },
-      { label: "Sandalias", icon: "sandals" },
-    ],
-  },
+const SKIN_BODY_PARTS: { id: SkinBodyPart; label: string; icon: string }[] = [
+  { id: "head", label: "Cabeza", icon: "part-head" },
+  { id: "neck", label: "Cuello", icon: "part-neck" },
+  { id: "torso", label: "Torso", icon: "part-torso" },
+  { id: "arms", label: "Brazos", icon: "part-arms" },
+  { id: "legs", label: "Piernas", icon: "part-legs" },
+  { id: "feet", label: "Pies", icon: "part-feet" },
 ];
 
 export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
@@ -175,10 +177,21 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
   const [accessoryForm, setAccessoryForm] = useState<AccessoryForm>(emptyAccessoryForm);
   const [isSavingAccessory, setIsSavingAccessory] = useState(false);
   const [accessoryError, setAccessoryError] = useState<string[] | null>(null);
-  const [equippedAccessoryIds, setEquippedAccessoryIds] = useState<string[]>([]);
-  const equippedAccessories = equippedAccessoryIds
-    .map((id) => accessories.find((accessory) => accessory.id === id))
-    .filter((accessory): accessory is SkinAccessoryData => Boolean(accessory));
+  const [equipped, setEquipped] = useState<EquippedAccessory[]>([]);
+  const [formTarget, setFormTarget] = useState<FormTarget>({ kind: "accessory", accessory: null });
+  const [isPlacementModalOpen, setIsPlacementModalOpen] = useState(false);
+  const [variantPicker, setVariantPicker] = useState<{ accessoryId: string; anchorRect: DOMRect } | null>(null);
+  // Lo que se dibuja en el maniqui: el original o la variante elegida de cada accesorio puesto.
+  const equippedLooks = equipped.flatMap(({ accessoryId, variantId }) => {
+    const accessory = accessories.find((current) => current.id === accessoryId);
+    if (!accessory) return [];
+    const variant = variantId ? accessory.variants.find((current) => current.id === variantId) : null;
+    return [{ key: `${accessoryId}-${variantId ?? "original"}`, look: variant ?? accessory }];
+  });
+  const pickerAccessory = variantPicker
+    ? accessories.find((accessory) => accessory.id === variantPicker.accessoryId) ?? null
+    : null;
+  const isEditing = formTarget.kind === "accessory" ? Boolean(formTarget.accessory) : Boolean(formTarget.variant);
   const selectedPartInfo = SKIN_BODY_PARTS.find((part) => part.id === selectedPart) ?? null;
   const selectedPartAccessories = accessories.filter((accessory) => accessory.bodyPart === selectedPart);
 
@@ -194,15 +207,54 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
     };
   }, [userId]);
 
-  function openAccessoryModal() {
-    setAccessoryForm(emptyAccessoryForm);
+  function openFormModal(target: FormTarget, form: AccessoryForm) {
+    setVariantPicker(null);
+    setFormTarget(target);
+    setAccessoryForm(form);
     setAccessoryError(null);
     setIsAccessoryModalOpen(true);
   }
 
+  function openAccessoryModal() {
+    openFormModal({ kind: "accessory", accessory: null }, emptyAccessoryForm);
+  }
+
+  function openEditAccessoryModal(accessory: SkinAccessoryData) {
+    openFormModal({ kind: "accessory", accessory }, lookToForm(accessory));
+  }
+
+  function openAddVariantModal(accessory: SkinAccessoryData) {
+    // Se parte de la posicion y tamaño del original, que suele ser donde tambien va la variante.
+    openFormModal(
+      { kind: "variant", accessory, variant: null },
+      { ...emptyAccessoryForm, offsetX: accessory.offsetX, offsetY: accessory.offsetY, scale: accessory.scale },
+    );
+  }
+
+  function openEditVariantModal(accessory: SkinAccessoryData, variant: SkinAccessoryVariantData) {
+    openFormModal({ kind: "variant", accessory, variant }, lookToForm(variant));
+  }
+
+  function toggleVariantPicker(accessoryId: string, anchor: HTMLElement) {
+    setVariantPicker((previous) =>
+      previous?.accessoryId === accessoryId ? null : { accessoryId, anchorRect: anchor.getBoundingClientRect() },
+    );
+  }
+
   function closeAccessoryModal() {
     if (isSavingAccessory) return;
+    setIsPlacementModalOpen(false);
     setIsAccessoryModalOpen(false);
+  }
+
+  function applyAccessoryPlacement(transform: AccessoryTransform) {
+    setAccessoryForm((previous) => ({
+      ...previous,
+      offsetX: transform.offsetX,
+      offsetY: transform.offsetY,
+      scale: transform.scale,
+    }));
+    setIsPlacementModalOpen(false);
   }
 
   function updateAccessoryImage(layer: SkinAccessoryLayer, file: File | undefined) {
@@ -219,44 +271,63 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
     reader.readAsDataURL(file);
   }
 
-  function toggleEquippedAccessory(accessoryId: string) {
-    setEquippedAccessoryIds((previous) =>
-      previous.includes(accessoryId) ? previous.filter((id) => id !== accessoryId) : [...previous, accessoryId],
-    );
+  // Pulsar la version que ya esta puesta la quita; pulsar otra la cambia manteniendo su orden de capas.
+  function selectAccessoryVariant(accessoryId: string, variantId: string | null) {
+    setEquipped((previous) => {
+      const current = previous.find((item) => item.accessoryId === accessoryId);
+      if (!current) return [...previous, { accessoryId, variantId }];
+      if (current.variantId === variantId) return previous.filter((item) => item.accessoryId !== accessoryId);
+      return previous.map((item) => (item.accessoryId === accessoryId ? { accessoryId, variantId } : item));
+    });
   }
 
   async function submitAccessory() {
     if (!selectedPart || isSavingAccessory) return;
     if (!accessoryForm.name.trim()) {
-      setAccessoryError([l("El accesorio necesita un nombre.")]);
+      setAccessoryError([l(formTarget.kind === "variant" ? "La variante necesita un nombre." : "El accesorio necesita un nombre.")]);
       return;
     }
     if (!accessoryForm.imageFront && !accessoryForm.imageBack) {
-      setAccessoryError([l("El accesorio necesita al menos una imagen (delantera o trasera).")]);
+      setAccessoryError([l("Necesita al menos una imagen (delantera o trasera).")]);
       return;
     }
 
     setIsSavingAccessory(true);
     setAccessoryError(null);
     try {
-      const saved = await saveSkinAccessory(userId, {
-        id: "",
-        bodyPart: selectedPart,
-        name: accessoryForm.name.trim(),
-        imageFront: accessoryForm.imageFront,
-        imageFrontPath: null,
-        imageBack: accessoryForm.imageBack,
-        imageBackPath: null,
-        armorBonus: parseStat(accessoryForm.armorBonus),
-        armorPenalty: parseStat(accessoryForm.armorPenalty),
-        speedBonus: parseStat(accessoryForm.speedBonus),
-        speedPenalty: parseStat(accessoryForm.speedPenalty),
-      });
-      setAccessories((previous) => [...previous, saved]);
+      let saved: SkinAccessoryData;
+      if (formTarget.kind === "variant") {
+        // Se usa la version mas reciente del accesorio por si sus variantes han cambiado mientras el modal estaba abierto.
+        const accessory = accessories.find((current) => current.id === formTarget.accessory.id) ?? formTarget.accessory;
+        saved = await saveSkinAccessoryVariant(userId, accessory, {
+          ...formToLook(accessoryForm, formTarget.variant),
+          id: formTarget.variant?.id ?? "",
+        });
+      } else {
+        const previous = formTarget.accessory;
+        saved = await saveSkinAccessory(
+          userId,
+          {
+            ...formToLook(accessoryForm, previous),
+            id: previous?.id ?? "",
+            bodyPart: previous?.bodyPart ?? selectedPart,
+            variants: previous?.variants ?? [],
+          },
+          previous,
+        );
+      }
+      setAccessories((previous) =>
+        previous.some((accessory) => accessory.id === saved.id)
+          ? previous.map((accessory) => (accessory.id === saved.id ? saved : accessory))
+          : [...previous, saved],
+      );
       setIsAccessoryModalOpen(false);
     } catch (error) {
-      console.error("No se pudo guardar el accesorio", error);
-      setAccessoryError([l("No se pudo guardar el accesorio."), ...describeSaveError(error, l)]);
+      console.error("No se pudo guardar", error);
+      setAccessoryError([
+        l(formTarget.kind === "variant" ? "No se pudo guardar la variante." : "No se pudo guardar el accesorio."),
+        ...describeSaveError(error, l),
+      ]);
     } finally {
       setIsSavingAccessory(false);
     }
@@ -288,26 +359,28 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
         {/* Capas de abajo a arriba: fondo, accesorios traseros, maniqui sin fondo, accesorios delanteros */}
         <div className="skinCreatorLayers">
           <img className="skinCreatorLayer" src={mannequinBackgroundImage} alt={l("Maniqui base")} draggable={false} />
-          {equippedAccessories.map(
-            (accessory) =>
-              accessory.imageBack && (
+          {equippedLooks.map(
+            ({ key, look }) =>
+              look.imageBack && (
                 <img
-                  key={`back-${accessory.id}`}
+                  key={`back-${key}`}
                   className="skinCreatorLayer"
-                  src={accessory.imageBack}
+                  style={getAccessoryTransformStyle(look)}
+                  src={look.imageBack}
                   alt=""
                   draggable={false}
                 />
               ),
           )}
           <img className="skinCreatorLayer" src={mannequinCutoutImage} alt="" draggable={false} />
-          {equippedAccessories.map(
-            (accessory) =>
-              accessory.imageFront && (
+          {equippedLooks.map(
+            ({ key, look }) =>
+              look.imageFront && (
                 <img
-                  key={`front-${accessory.id}`}
+                  key={`front-${key}`}
                   className="skinCreatorLayer"
-                  src={accessory.imageFront}
+                  style={getAccessoryTransformStyle(look)}
+                  src={look.imageFront}
                   alt=""
                   draggable={false}
                 />
@@ -326,35 +399,53 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
               </button>
             </header>
             <div className="skinCreatorOptions">
-              {selectedPartInfo.options.map((option) => (
-                <button key={option.label} disabled title={l("Proximamente")}>
-                  <img className="skinCreatorIcon" src={skinIcon(option.icon)} alt="" draggable={false} />
-                  <span>{l(option.label)}</span>
-                </button>
-              ))}
-              {selectedPartAccessories.map((accessory) => (
-                <button
-                  className={`skinAccessoryItem${equippedAccessoryIds.includes(accessory.id) ? " selected" : ""}`}
-                  key={accessory.id}
-                  onClick={() => toggleEquippedAccessory(accessory.id)}
-                  title={equippedAccessoryIds.includes(accessory.id) ? l("Quitar del maniqui") : l("Poner en el maniqui")}
-                >
-                  {accessory.imageFront || accessory.imageBack ? (
-                    <img
-                      className="skinAccessoryThumb"
-                      src={accessory.imageFront ?? accessory.imageBack ?? ""}
-                      alt=""
-                      draggable={false}
-                    />
-                  ) : (
-                    <span className="skinAccessoryThumb placeholder" />
-                  )}
-                  <div className="skinAccessoryInfo">
-                    <strong>{accessory.name}</strong>
-                    <small>{formatAccessoryStats(accessory, l) || l("Sin modificadores")}</small>
+              {selectedPartAccessories.length === 0 && (
+                <p className="emptyText">{l("Todavia no hay accesorios. Pulsa \"Añadir accesorio\" para crear uno.")}</p>
+              )}
+              {selectedPartAccessories.map((accessory) => {
+                const equippedItem = equipped.find((item) => item.accessoryId === accessory.id);
+                const equippedVariant = equippedItem?.variantId
+                  ? accessory.variants.find((variant) => variant.id === equippedItem.variantId)
+                  : null;
+                const isPickerOpen = variantPicker?.accessoryId === accessory.id;
+                return (
+                  <div className="skinAccessoryRow" key={accessory.id}>
+                    <button
+                      className={`skinAccessoryItem${equippedItem ? " selected" : ""}${isPickerOpen ? " pickerOpen" : ""}`}
+                      data-variant-anchor={accessory.id}
+                      aria-expanded={isPickerOpen}
+                      onClick={(event) => toggleVariantPicker(accessory.id, event.currentTarget)}
+                      title={l("Elegir variante")}
+                    >
+                      <AccessoryThumb
+                        className="skinAccessoryThumb"
+                        imageFront={(equippedVariant ?? accessory).imageFront}
+                        imageBack={(equippedVariant ?? accessory).imageBack}
+                      />
+                      <div className="skinAccessoryInfo">
+                        <strong>{accessory.name}</strong>
+                        <small>
+                          {equippedItem
+                            ? `${l("Puesto")}: ${equippedVariant?.name ?? l("Original")}`
+                            : formatAccessoryStats(accessory, l) || l("Sin modificadores")}
+                        </small>
+                        {accessory.variants.length > 0 && (
+                          <small>
+                            {accessory.variants.length} {l(accessory.variants.length === 1 ? "variante" : "variantes")}
+                          </small>
+                        )}
+                      </div>
+                    </button>
+                    <button
+                      className="skinAccessoryEdit"
+                      onClick={() => openEditAccessoryModal(accessory)}
+                      title={l("Editar accesorio")}
+                    >
+                      {l("Editar")}
+                    </button>
                   </div>
-                </button>
-              ))}
+                );
+              })}
             </div>
           </>
         ) : (
@@ -364,10 +455,12 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
 
       {isAccessoryModalOpen && selectedPartInfo && (
         <div className="modalBackdrop" onMouseDown={closeAccessoryModal}>
-          <div className="modalPanel" onMouseDown={(event) => event.stopPropagation()}>
+          <div className="modalPanel skinAccessoryModal" onMouseDown={(event) => event.stopPropagation()}>
             <div className="modalHeader">
               <h2>
-                {l("Nuevo accesorio")} · {l(selectedPartInfo.label)}
+                {formTarget.kind === "variant"
+                  ? `${isEditing ? l("Editar variante") : l("Nueva variante")} · ${formTarget.accessory.name}`
+                  : `${isEditing ? l("Editar accesorio") : l("Nuevo accesorio")} · ${l(selectedPartInfo.label)}`}
               </h2>
               <button disabled={isSavingAccessory} onClick={closeAccessoryModal}>
                 {l("Cerrar")}
@@ -418,6 +511,28 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
                 );
               })}
             </div>
+            <div className="skinAccessoryPlacementSummary">
+              <div>
+                <strong>{l("Posicion y tamaño")}</strong>
+                <small>
+                  {l("Tamaño")}: {Math.round(accessoryForm.scale * 100)}% ·{" "}
+                  {accessoryForm.offsetX === 0 && accessoryForm.offsetY === 0 ? l("Centrado") : l("Desplazado")}
+                </small>
+              </div>
+              <button
+                type="button"
+                disabled={!accessoryForm.imageFront && !accessoryForm.imageBack}
+                title={!accessoryForm.imageFront && !accessoryForm.imageBack ? l("Sube primero una imagen.") : undefined}
+                onClick={() => setIsPlacementModalOpen(true)}
+              >
+                {l("Ajustar en el maniqui")}
+              </button>
+            </div>
+            {formTarget.kind === "variant" && (
+              <p className="skinVariantStatsHint">
+                {l("Estos valores se suman o restan a los del original")} ({formatAccessoryStats(formTarget.accessory, l) || l("Sin modificadores")}).
+              </p>
+            )}
             <div className="skinAccessoryStats">
               <label>
                 {l("Armadura que da")}
@@ -464,10 +579,43 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
               </div>
             )}
             <button className="primary" disabled={isSavingAccessory} onClick={() => void submitAccessory()}>
-              {isSavingAccessory ? l("Guardando...") : l("Guardar accesorio")}
+              {isSavingAccessory ? l("Guardando...")
+                : isEditing
+                  ? l("Guardar cambios")
+                  : formTarget.kind === "variant"
+                    ? l("Guardar variante")
+                    : l("Guardar accesorio")}
             </button>
           </div>
         </div>
+      )}
+
+      {variantPicker && pickerAccessory && (
+        <SkinAccessoryVariantPicker
+          l={l}
+          accessory={pickerAccessory}
+          anchorRect={variantPicker.anchorRect}
+          selectedVariantId={equipped.find((item) => item.accessoryId === pickerAccessory.id)?.variantId}
+          onSelect={(variantId) => selectAccessoryVariant(pickerAccessory.id, variantId)}
+          onAddVariant={() => openAddVariantModal(pickerAccessory)}
+          onEditVariant={(variant) => openEditVariantModal(pickerAccessory, variant)}
+          onClose={() => setVariantPicker(null)}
+        />
+      )}
+
+      {isAccessoryModalOpen && isPlacementModalOpen && (
+        <AccessoryPlacementModal
+          l={l}
+          imageFront={accessoryForm.imageFront}
+          imageBack={accessoryForm.imageBack}
+          initialTransform={{
+            offsetX: accessoryForm.offsetX,
+            offsetY: accessoryForm.offsetY,
+            scale: accessoryForm.scale,
+          }}
+          onApply={applyAccessoryPlacement}
+          onCancel={() => setIsPlacementModalOpen(false)}
+        />
       )}
     </main>
   );

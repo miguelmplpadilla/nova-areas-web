@@ -1894,10 +1894,6 @@ small {
   object-fit: contain;
 }
 
-.skinCreatorOptions button:disabled {
-  cursor: not-allowed;
-}
-
 .skinCreatorPartHeader {
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
@@ -1913,6 +1909,21 @@ small {
   white-space: nowrap;
 }
 
+.skinAccessoryRow {
+  display: flex;
+  gap: 6px;
+}
+
+.skinAccessoryRow .skinAccessoryItem {
+  flex: 1;
+  min-width: 0;
+}
+
+.skinAccessoryEdit {
+  flex: none;
+  padding: 4px 10px;
+}
+
 .skinAccessoryItem {
   justify-content: flex-start;
   text-align: left;
@@ -1925,16 +1936,165 @@ small {
   border-radius: 6px;
 }
 
-.skinAccessoryThumb {
-  flex: none;
-  width: 32px;
-  height: 32px;
-  object-fit: contain;
-  border-radius: 4px;
+.skinAccessoryThumbBox {
+  position: relative;
+  display: block;
+  overflow: hidden;
 }
 
-.skinAccessoryThumb.placeholder {
-  background: #e0e5e9;
+.skinAccessoryThumbInner {
+  position: absolute;
+}
+
+.skinAccessoryThumb {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 4px;
+  background: #eef1f3;
+}
+
+.skinAccessoryItem.pickerOpen {
+  outline: 2px solid #2f7db3;
+  outline-offset: 1px;
+}
+
+.skinVariantPicker {
+  position: fixed;
+  z-index: 9;
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #d5dce1;
+  border-radius: 8px;
+  background: #ffffff;
+  box-shadow: 0 12px 32px rgba(22, 30, 36, 0.22);
+}
+
+.skinVariantPickerHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.skinVariantPickerHeader strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skinVariantPickerClose {
+  flex: none;
+  min-height: 0;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.skinVariantList {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  padding: 2px 2px 8px;
+  scroll-snap-type: x proximity;
+}
+
+.skinVariantTileWrapper {
+  position: relative;
+  flex: none;
+  scroll-snap-align: start;
+}
+
+.skinVariantTile {
+  position: relative;
+  display: block;
+  flex: none;
+  width: 76px;
+  height: 76px;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 2px solid #d5dce1;
+  border-radius: 8px;
+  background: #eef1f3;
+  scroll-snap-align: start;
+}
+
+.skinVariantTile.selected {
+  border-color: #2f7db3;
+  box-shadow: 0 0 0 2px rgba(47, 125, 179, 0.25);
+}
+
+.skinVariantTileThumb {
+  position: absolute;
+  inset: 4px 4px 18px;
+}
+
+.skinVariantTileName {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  padding: 1px 4px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.85);
+  font-size: 11px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skinVariantTileEdit {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 22px;
+  height: 22px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.skinVariantTileWrapper:hover .skinVariantTileEdit,
+.skinVariantTileEdit:focus-visible {
+  opacity: 1;
+}
+
+.skinVariantAdd {
+  border-style: dashed;
+  background: #ffffff;
+  color: #5d6b75;
+  font-size: 30px;
+  line-height: 1;
+}
+
+.skinVariantTooltip {
+  position: fixed;
+  z-index: 12;
+  display: grid;
+  gap: 2px;
+  max-width: 240px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: #1e252b;
+  color: #ffffff;
+  font-size: 12px;
+  pointer-events: none;
+  transform: translate(-50%, -100%);
+}
+
+.skinVariantStatsHint {
+  margin: 0;
+  color: #5d6b75;
 }
 
 .skinAccessoryInfo {
@@ -1945,6 +2105,118 @@ small {
 
 .skinAccessoryInfo small {
   color: #5d6b75;
+}
+
+.skinAccessoryModal {
+  width: min(640px, 100%);
+}
+
+.skinAccessoryPlacementSummary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid #d5dce1;
+  border-radius: 6px;
+}
+
+.skinAccessoryPlacementSummary div {
+  display: grid;
+  gap: 2px;
+}
+
+.skinAccessoryPlacementSummary small {
+  color: #5d6b75;
+}
+
+.skinPlacementBackdrop {
+  z-index: 11;
+}
+
+.skinPlacementModal {
+  width: auto;
+  max-width: 100%;
+  justify-items: center;
+}
+
+.skinPlacementModal .modalHeader {
+  width: 100%;
+}
+
+.skinPlacementHint {
+  margin: 0;
+  color: #5d6b75;
+}
+
+.skinPlacementFooter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.skinPlacementFooter span {
+  margin-right: auto;
+  color: #5d6b75;
+}
+
+/* Doble clase para ganar a .skinCreatorLayers (height: 100%), que colapsaria el lienzo dentro del modal. */
+.skinCreatorLayers.skinAccessoryPlacementCanvas {
+  justify-self: center;
+  height: min(720px, calc(92vh - 170px));
+  overflow: hidden;
+  user-select: none;
+  border: 1px solid #d5dce1;
+  border-radius: 6px;
+  cursor: grab;
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+
+.skinAccessoryPlacementCanvas:active {
+  cursor: grabbing;
+}
+
+.skinAccessoryFrame {
+  position: absolute;
+  border: 1.5px dashed #2f7db3;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7);
+  cursor: move;
+}
+
+.skinAccessoryHandle {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border: 2px solid #2f7db3;
+  border-radius: 3px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(22, 30, 36, 0.35);
+}
+
+.skinAccessoryHandle.nw {
+  top: -8px;
+  left: -8px;
+  cursor: nwse-resize;
+}
+
+.skinAccessoryHandle.ne {
+  top: -8px;
+  right: -8px;
+  cursor: nesw-resize;
+}
+
+.skinAccessoryHandle.sw {
+  bottom: -8px;
+  left: -8px;
+  cursor: nesw-resize;
+}
+
+.skinAccessoryHandle.se {
+  right: -8px;
+  bottom: -8px;
+  cursor: nwse-resize;
 }
 
 .skinAccessoryImages {
@@ -2026,6 +2298,7 @@ small {
 
 .skinCreatorLayer {
   position: absolute;
+  transform-origin: center;
   inset: 0;
   width: 100%;
   height: 100%;

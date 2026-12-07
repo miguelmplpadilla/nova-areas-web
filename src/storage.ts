@@ -217,19 +217,34 @@ export type SkinBodyPart = "head" | "neck" | "torso" | "arms" | "legs" | "feet";
 
 export type SkinAccessoryLayer = "front" | "back";
 
-export type SkinAccessoryData = {
-  id: string;
-  bodyPart: SkinBodyPart;
+// Campos comunes a un accesorio y a cada una de sus variantes.
+export type SkinAccessoryLook = {
   name: string;
   imageFront: string | null;
   imageFrontPath: string | null;
   imageBack: string | null;
   imageBackPath: string | null;
+  // En un accesorio son sus valores; en una variante se suman/restan a los del accesorio original.
   armorBonus: number;
   armorPenalty: number;
   speedBonus: number;
   speedPenalty: number;
+  // Posicion (en % del tamaño del maniqui) y escala que se aplican a las dos imagenes a la vez.
+  offsetX: number;
+  offsetY: number;
+  scale: number;
 };
+
+export type SkinAccessoryVariantData = SkinAccessoryLook & { id: string };
+
+export type SkinAccessoryData = SkinAccessoryLook & {
+  id: string;
+  bodyPart: SkinBodyPart;
+  variants: SkinAccessoryVariantData[];
+};
+
+export const SKIN_ACCESSORY_MIN_SCALE = 0.1;
+export const SKIN_ACCESSORY_MAX_SCALE = 3;
 
 function getUserSkinAccessoriesCollection(userId: string) {
   return collection(db!, "users", userId, "skinAccessories");
@@ -245,6 +260,14 @@ async function resolveStorageUrl(path: string | null) {
   }
 }
 
+async function resolveLookImages<T extends SkinAccessoryLook>(look: T): Promise<T> {
+  const [imageFront, imageBack] = await Promise.all([
+    resolveStorageUrl(look.imageFrontPath),
+    resolveStorageUrl(look.imageBackPath),
+  ]);
+  return { ...look, imageFront, imageBack };
+}
+
 export async function listSkinAccessories(userId: string): Promise<SkinAccessoryData[]> {
   if (!db) throw new Error("Firestore no esta configurado.");
 
@@ -253,13 +276,8 @@ export async function listSkinAccessories(userId: string): Promise<SkinAccessory
 
   return Promise.all(
     snapshot.docs.map(async (accessoryDoc) => {
-      const accessory = normalizeSkinAccessory({ ...accessoryDoc.data(), id: accessoryDoc.id });
-      const [imageFront, imageBack] = await Promise.all([
-        resolveStorageUrl(accessory.imageFrontPath),
-        resolveStorageUrl(accessory.imageBackPath),
-      ]);
-
-      return { ...accessory, imageFront, imageBack };
+      const accessory = await resolveLookImages(normalizeSkinAccessory({ ...accessoryDoc.data(), id: accessoryDoc.id }));
+      return { ...accessory, variants: await Promise.all(accessory.variants.map(resolveLookImages)) };
     }),
   );
 }
@@ -310,39 +328,77 @@ async function uploadSkinAccessoryImage(
   return destinationPath;
 }
 
-export async function saveSkinAccessory(userId: string, accessory: SkinAccessoryData): Promise<SkinAccessoryData> {
-  if (!db) throw new SkinAccessorySaveError("config", null, "Firestore no esta configurado.");
-  if (!cloudStorage) throw new SkinAccessorySaveError("config", null, "Firebase Storage no esta configurado.");
-
-  const accessoryId = accessory.id || crypto.randomUUID();
-  const normalized = normalizeSkinAccessory({ ...accessory, id: accessoryId });
-  const basePath = `users/${userId}/skins/accessories/${accessoryId}`;
+// Sube las imagenes nuevas de un accesorio o variante. Nombre unico por subida para evitar la cache del navegador.
+async function uploadLookImages(look: SkinAccessoryLook, basePath: string) {
+  const uploadStamp = Date.now();
   const imageFrontPath = await uploadSkinAccessoryImage(
-    normalized.imageFront,
-    normalized.imageFrontPath,
-    `${basePath}-front.webp`,
+    look.imageFront,
+    look.imageFrontPath,
+    `${basePath}-front-${uploadStamp}.webp`,
     "front",
   );
   const imageBackPath = await uploadSkinAccessoryImage(
-    normalized.imageBack,
-    normalized.imageBackPath,
-    `${basePath}-back.webp`,
+    look.imageBack,
+    look.imageBackPath,
+    `${basePath}-back-${uploadStamp}.webp`,
     "back",
   );
+  return { imageFrontPath, imageBackPath };
+}
+
+// Borra de Storage las imagenes que tenia `previous` y ya no se usan. Si falla solo queda un archivo huerfano.
+async function deleteUnusedLookImages(previous: SkinAccessoryLook | null, current: (string | null)[]) {
+  if (!previous || !cloudStorage) return;
+  const storage = cloudStorage;
+  const stillUsed = new Set(current);
+  const unusedPaths = [previous.imageFrontPath, previous.imageBackPath].filter(
+    (path): path is string => Boolean(path) && !stillUsed.has(path),
+  );
+  await Promise.all(unusedPaths.map((path) => deleteObject(ref(storage, path)).catch(() => undefined)));
+}
+
+function getStoredLookFields(look: SkinAccessoryLook) {
+  return {
+    name: look.name,
+    imageFrontPath: look.imageFrontPath,
+    imageBackPath: look.imageBackPath,
+    armorBonus: look.armorBonus,
+    armorPenalty: look.armorPenalty,
+    speedBonus: look.speedBonus,
+    speedPenalty: look.speedPenalty,
+    offsetX: look.offsetX,
+    offsetY: look.offsetY,
+    scale: look.scale,
+  };
+}
+
+/**
+ * Crea un accesorio nuevo (sin `id`) o actualiza uno existente. Sus variantes no se tocan.
+ * Al editar, `previous` es el accesorio tal y como estaba guardado: sus imagenes que ya no se usen se borran de Storage.
+ */
+export async function saveSkinAccessory(
+  userId: string,
+  accessory: SkinAccessoryData,
+  previous: SkinAccessoryData | null = null,
+): Promise<SkinAccessoryData> {
+  if (!db) throw new SkinAccessorySaveError("config", null, "Firestore no esta configurado.");
+  if (!cloudStorage) throw new SkinAccessorySaveError("config", null, "Firebase Storage no esta configurado.");
+
+  const isNew = !accessory.id;
+  const accessoryId = accessory.id || crypto.randomUUID();
+  const normalized = normalizeSkinAccessory({ ...accessory, id: accessoryId });
+  const paths = await uploadLookImages(normalized, `users/${userId}/skins/accessories/${accessoryId}`);
+  const saved: SkinAccessoryData = { ...normalized, ...paths, variants: accessory.variants };
 
   try {
     await setDoc(
       doc(getUserSkinAccessoriesCollection(userId), accessoryId),
       {
-        bodyPart: normalized.bodyPart,
-        name: normalized.name,
-        imageFrontPath,
-        imageBackPath,
-        armorBonus: normalized.armorBonus,
-        armorPenalty: normalized.armorPenalty,
-        speedBonus: normalized.speedBonus,
-        speedPenalty: normalized.speedPenalty,
-        createdAt: serverTimestamp(),
+        bodyPart: saved.bodyPart,
+        ...getStoredLookFields(saved),
+        // Campo de la version con una sola imagen; se limpia para que no reaparezca como imagen delantera.
+        imagePath: null,
+        ...(isNew ? { variants: [], createdAt: serverTimestamp() } : { updatedAt: serverTimestamp() }),
       },
       { merge: true },
     );
@@ -350,30 +406,89 @@ export async function saveSkinAccessory(userId: string, accessory: SkinAccessory
     throw new SkinAccessorySaveError("firestore", error);
   }
 
-  return { ...normalized, imageFrontPath, imageBackPath };
+  await deleteUnusedLookImages(previous, [paths.imageFrontPath, paths.imageBackPath]);
+  return saved;
 }
 
-function normalizeSkinAccessory(value: unknown): SkinAccessoryData {
+/**
+ * Crea (sin `id`) o actualiza una variante de `accessory` y devuelve el accesorio con la lista de variantes actualizada.
+ */
+export async function saveSkinAccessoryVariant(
+  userId: string,
+  accessory: SkinAccessoryData,
+  variant: SkinAccessoryVariantData,
+): Promise<SkinAccessoryData> {
+  if (!db) throw new SkinAccessorySaveError("config", null, "Firestore no esta configurado.");
+  if (!cloudStorage) throw new SkinAccessorySaveError("config", null, "Firebase Storage no esta configurado.");
+
+  const variantId = variant.id || crypto.randomUUID();
+  const previous = accessory.variants.find((current) => current.id === variant.id) ?? null;
+  const normalized = normalizeSkinAccessoryVariant({ ...variant, id: variantId });
+  const paths = await uploadLookImages(
+    normalized,
+    `users/${userId}/skins/accessories/${accessory.id}/variants/${variantId}`,
+  );
+  const saved: SkinAccessoryVariantData = { ...normalized, ...paths };
+  const variants = previous
+    ? accessory.variants.map((current) => (current.id === variantId ? saved : current))
+    : [...accessory.variants, saved];
+
+  try {
+    await setDoc(
+      doc(getUserSkinAccessoriesCollection(userId), accessory.id),
+      {
+        // Solo se guardan las rutas de Storage, nunca las URLs ni las imagenes en base64.
+        variants: variants.map((current) => ({ id: current.id, ...getStoredLookFields(current) })),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+  } catch (error) {
+    throw new SkinAccessorySaveError("firestore", error);
+  }
+
+  await deleteUnusedLookImages(previous, [paths.imageFrontPath, paths.imageBackPath]);
+  return { ...accessory, variants };
+}
+
+function normalizeSkinAccessoryLook(value: unknown): SkinAccessoryLook {
   // "image"/"imagePath" son de la version anterior (una sola imagen): se tratan como capa delantera.
-  const accessory =
-    typeof value === "object" && value
-      ? (value as Partial<SkinAccessoryData> & { image?: unknown; imagePath?: unknown })
-      : {};
-  const bodyParts: SkinBodyPart[] = ["head", "neck", "torso", "arms", "legs", "feet"];
+  const look =
+    typeof value === "object" && value ? (value as Partial<SkinAccessoryLook> & { image?: unknown; imagePath?: unknown }) : {};
   const getString = (candidate: unknown) => (typeof candidate === "string" && candidate ? candidate : null);
 
   return {
+    name: typeof look.name === "string" ? look.name : "",
+    imageFront: getString(look.imageFront) ?? getString(look.image),
+    imageFrontPath: getString(look.imageFrontPath) ?? getString(look.imagePath),
+    imageBack: getString(look.imageBack),
+    imageBackPath: getString(look.imageBackPath),
+    armorBonus: Math.max(0, getFiniteNumber(look.armorBonus, 0)),
+    armorPenalty: Math.max(0, getFiniteNumber(look.armorPenalty, 0)),
+    speedBonus: Math.max(0, getFiniteNumber(look.speedBonus, 0)),
+    speedPenalty: Math.max(0, getFiniteNumber(look.speedPenalty, 0)),
+    offsetX: clampNumber(getFiniteNumber(look.offsetX, 0), -100, 100),
+    offsetY: clampNumber(getFiniteNumber(look.offsetY, 0), -100, 100),
+    scale: clampNumber(getFiniteNumber(look.scale, 1), SKIN_ACCESSORY_MIN_SCALE, SKIN_ACCESSORY_MAX_SCALE),
+  };
+}
+
+function normalizeSkinAccessoryVariant(value: unknown): SkinAccessoryVariantData {
+  const variant = typeof value === "object" && value ? (value as Partial<SkinAccessoryVariantData>) : {};
+  return { ...normalizeSkinAccessoryLook(variant), id: typeof variant.id === "string" ? variant.id : "" };
+}
+
+function normalizeSkinAccessory(value: unknown): SkinAccessoryData {
+  const accessory = typeof value === "object" && value ? (value as Partial<SkinAccessoryData>) : {};
+  const bodyParts: SkinBodyPart[] = ["head", "neck", "torso", "arms", "legs", "feet"];
+
+  return {
+    ...normalizeSkinAccessoryLook(accessory),
     id: typeof accessory.id === "string" ? accessory.id : "",
     bodyPart: bodyParts.includes(accessory.bodyPart as SkinBodyPart) ? (accessory.bodyPart as SkinBodyPart) : "head",
-    name: typeof accessory.name === "string" ? accessory.name : "",
-    imageFront: getString(accessory.imageFront) ?? getString(accessory.image),
-    imageFrontPath: getString(accessory.imageFrontPath) ?? getString(accessory.imagePath),
-    imageBack: getString(accessory.imageBack),
-    imageBackPath: getString(accessory.imageBackPath),
-    armorBonus: Math.max(0, getFiniteNumber(accessory.armorBonus, 0)),
-    armorPenalty: Math.max(0, getFiniteNumber(accessory.armorPenalty, 0)),
-    speedBonus: Math.max(0, getFiniteNumber(accessory.speedBonus, 0)),
-    speedPenalty: Math.max(0, getFiniteNumber(accessory.speedPenalty, 0)),
+    variants: Array.isArray(accessory.variants)
+      ? accessory.variants.map(normalizeSkinAccessoryVariant).filter((variant) => variant.id)
+      : [],
   };
 }
 
