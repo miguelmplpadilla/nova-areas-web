@@ -23,6 +23,7 @@ export interface TokenData {
   typeToken: TokenType;
   nationId: string | null;
   nationEraId: string | null;
+  skinId: string | null;
   isEditedInUnit: boolean;
 }
 
@@ -99,4 +100,5 @@ export interface TokenFormData {
   typeToken: TokenType;
   nationId: string;
   nationEraId: string;
+  skinId: string;
 }

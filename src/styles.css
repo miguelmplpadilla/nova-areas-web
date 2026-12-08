@@ -2178,11 +2178,20 @@ small {
   cursor: grabbing;
 }
 
-.skinAccessoryFrame {
+.skinAccessoryFrameWrapper {
   position: absolute;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.skinAccessoryFrame {
+  position: relative;
+  width: 100%;
+  height: 100%;
   border: 1.5px dashed #2f7db3;
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7);
   cursor: move;
+  pointer-events: auto;
 }
 
 .skinAccessoryHandle {
@@ -2217,6 +2226,37 @@ small {
   right: -8px;
   bottom: -8px;
   cursor: nwse-resize;
+}
+
+.skinAccessoryRotateHandle {
+  position: absolute;
+  top: -30px;
+  left: 50%;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  border: 2px solid #b35f2f;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(22, 30, 36, 0.35);
+  cursor: grab;
+  pointer-events: auto;
+}
+
+.skinAccessoryRotateHandle:active {
+  cursor: grabbing;
+}
+
+.skinAccessoryRotateHandle::before {
+  content: "";
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  width: 1.5px;
+  height: 12px;
+  margin-left: -0.75px;
+  background: #b35f2f;
+  pointer-events: none;
 }
 
 .skinAccessoryImages {
@@ -2281,18 +2321,247 @@ small {
 
 .skinCreatorStage {
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 10px;
   min-width: 0;
   min-height: 0;
   padding: 16px;
   background: #ffffff;
 }
 
+.skinLayerOrder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 100%;
+  flex: none;
+}
+
+.skinLayerOrderLabel {
+  color: #687680;
+  font-size: 0.78rem;
+}
+
+.skinLayerOrderList {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  padding: 2px 4px 6px;
+  max-width: 100%;
+}
+
+.skinLayerOrderItem {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.skinLayerOrderContent {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.skinLayerOrderContent small {
+  max-width: 56px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.7rem;
+  color: #52606a;
+  text-align: center;
+}
+
+.skinLayerOrderThumb {
+  width: 42px;
+  height: 42px;
+  border-radius: 6px;
+  background: #eef1f3;
+  border: 1px solid #d5dce1;
+}
+
+.skinLayerOrderArrow {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+  border-radius: 4px;
+}
+
+/* --- Skins guardadas (panel izquierdo) --- */
+
+.skinSavedSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-top: 1px solid #d5dce1;
+  overflow-y: auto;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.skinSavedHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.skinSavedHeader h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.skinSavedList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.skinSavedItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid #d5dce1;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.skinSavedItemMain {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  text-align: left;
+  background: #f7f9fa;
+  border: none;
+  cursor: pointer;
+}
+
+.skinSavedItemMain:hover {
+  background: #eef1f3;
+}
+
+.skinSavedItemMain strong {
+  font-size: 13px;
+}
+
+.skinSavedItemMain small {
+  font-size: 11px;
+  color: #687680;
+}
+
+.skinSavedItemActions {
+  display: flex;
+  gap: 4px;
+  padding: 4px 8px 6px;
+}
+
+.skinSavedItemActions button {
+  flex: 1;
+  font-size: 11px;
+  padding: 2px 6px;
+}
+
+/* --- Save skin modal --- */
+
+.skinSaveModal {
+  max-width: 380px;
+}
+
+.skinSaveModalInfo {
+  margin: 4px 0;
+  font-size: 13px;
+  color: #687680;
+}
+
+/* --- Skin picker (en token form) --- */
+
+.tokenFormSkinField {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tokenFormSkinRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tokenFormSkinName {
+  flex: 1;
+  font-size: 13px;
+  color: #384148;
+}
+
+.tokenFormSkinStats {
+  font-size: 12px;
+  color: #687680;
+}
+
+.skinPickerModal {
+  max-width: 480px;
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+.skinPickerList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.skinPickerItem {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  text-align: left;
+  border: 2px solid #d5dce1;
+  border-radius: 8px;
+  background: #f7f9fa;
+  cursor: pointer;
+}
+
+.skinPickerItem:hover {
+  background: #eef1f3;
+}
+
+.skinPickerItem.selected {
+  border-color: #b35f2f;
+  background: #fdf5f0;
+}
+
+.skinPickerItem strong {
+  font-size: 14px;
+}
+
+.skinPickerItem small {
+  font-size: 12px;
+  color: #687680;
+}
+
 .skinCreatorLayers {
   position: relative;
-  height: 100%;
+  flex: 1 1 0;
+  min-height: 0;
   max-width: 100%;
+  max-height: 100%;
   aspect-ratio: 1692 / 2000;
 }
 

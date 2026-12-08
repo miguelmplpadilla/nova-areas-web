@@ -229,10 +229,11 @@ export type SkinAccessoryLook = {
   armorPenalty: number;
   speedBonus: number;
   speedPenalty: number;
-  // Posicion (en % del tamaño del maniqui) y escala que se aplican a las dos imagenes a la vez.
+  // Posicion (en % del tamaño del maniqui), escala y rotacion que se aplican a las dos imagenes a la vez.
   offsetX: number;
   offsetY: number;
   scale: number;
+  rotation: number;
 };
 
 export type SkinAccessoryVariantData = SkinAccessoryLook & { id: string };
@@ -241,6 +242,22 @@ export type SkinAccessoryData = SkinAccessoryLook & {
   id: string;
   bodyPart: SkinBodyPart;
   variants: SkinAccessoryVariantData[];
+};
+
+// Skin guardada: una combinacion de accesorios equipados con sus variantes y orden de capas.
+export type SavedSkinEntry = {
+  accessoryId: string;
+  variantId: string | null;
+};
+
+export type SavedSkinData = {
+  id: string;
+  name: string;
+  entries: SavedSkinEntry[];
+  totalArmorBonus: number;
+  totalArmorPenalty: number;
+  totalSpeedBonus: number;
+  totalSpeedPenalty: number;
 };
 
 export const SKIN_ACCESSORY_MIN_SCALE = 0.1;
@@ -369,6 +386,7 @@ function getStoredLookFields(look: SkinAccessoryLook) {
     offsetX: look.offsetX,
     offsetY: look.offsetY,
     scale: look.scale,
+    rotation: look.rotation,
   };
 }
 
@@ -451,6 +469,78 @@ export async function saveSkinAccessoryVariant(
   return { ...accessory, variants };
 }
 
+// --- Skins guardadas ---
+
+function getUserSavedSkinsCollection(userId: string) {
+  return collection(db!, "users", userId, "savedSkins");
+}
+
+export async function listSavedSkins(userId: string): Promise<SavedSkinData[]> {
+  if (!db) throw new Error("Firestore no esta configurado.");
+
+  const skinsQuery = query(getUserSavedSkinsCollection(userId), orderBy("createdAt", "asc"));
+  const snapshot = await getDocs(skinsQuery);
+
+  return snapshot.docs.map((skinDoc) => normalizeSavedSkin({ ...skinDoc.data(), id: skinDoc.id }));
+}
+
+export async function saveSavedSkin(userId: string, skin: SavedSkinData): Promise<SavedSkinData> {
+  if (!db) throw new Error("Firestore no esta configurado.");
+
+  const skinId = skin.id || crypto.randomUUID();
+  const normalized = normalizeSavedSkin({ ...skin, id: skinId });
+  const isNew = !skin.id;
+
+  await setDoc(
+    doc(getUserSavedSkinsCollection(userId), skinId),
+    {
+      name: normalized.name,
+      entries: normalized.entries.map((entry) => ({
+        accessoryId: entry.accessoryId,
+        variantId: entry.variantId,
+      })),
+      totalArmorBonus: normalized.totalArmorBonus,
+      totalArmorPenalty: normalized.totalArmorPenalty,
+      totalSpeedBonus: normalized.totalSpeedBonus,
+      totalSpeedPenalty: normalized.totalSpeedPenalty,
+      ...(isNew ? { createdAt: serverTimestamp() } : { updatedAt: serverTimestamp() }),
+    },
+    { merge: true },
+  );
+
+  return normalized;
+}
+
+export async function deleteSavedSkin(userId: string, skinId: string): Promise<void> {
+  if (!db) throw new Error("Firestore no esta configurado.");
+
+  await deleteDoc(doc(getUserSavedSkinsCollection(userId), skinId));
+}
+
+function normalizeSavedSkin(value: unknown): SavedSkinData {
+  const skin = typeof value === "object" && value ? (value as Partial<SavedSkinData>) : {};
+
+  return {
+    id: typeof skin.id === "string" && skin.id ? skin.id : "",
+    name: typeof skin.name === "string" && skin.name ? skin.name : "Skin",
+    entries: Array.isArray(skin.entries)
+      ? skin.entries
+          .map((entry: unknown) => {
+            const e = typeof entry === "object" && entry ? (entry as Partial<SavedSkinEntry>) : {};
+            return {
+              accessoryId: typeof e.accessoryId === "string" ? e.accessoryId : "",
+              variantId: typeof e.variantId === "string" ? e.variantId : null,
+            };
+          })
+          .filter((entry) => entry.accessoryId)
+      : [],
+    totalArmorBonus: getFiniteNumber(skin.totalArmorBonus, 0),
+    totalArmorPenalty: getFiniteNumber(skin.totalArmorPenalty, 0),
+    totalSpeedBonus: getFiniteNumber(skin.totalSpeedBonus, 0),
+    totalSpeedPenalty: getFiniteNumber(skin.totalSpeedPenalty, 0),
+  };
+}
+
 function normalizeSkinAccessoryLook(value: unknown): SkinAccessoryLook {
   // "image"/"imagePath" son de la version anterior (una sola imagen): se tratan como capa delantera.
   const look =
@@ -470,6 +560,7 @@ function normalizeSkinAccessoryLook(value: unknown): SkinAccessoryLook {
     offsetX: clampNumber(getFiniteNumber(look.offsetX, 0), -100, 100),
     offsetY: clampNumber(getFiniteNumber(look.offsetY, 0), -100, 100),
     scale: clampNumber(getFiniteNumber(look.scale, 1), SKIN_ACCESSORY_MIN_SCALE, SKIN_ACCESSORY_MAX_SCALE),
+    rotation: clampNumber(Math.round(getFiniteNumber(look.rotation, 0)), 0, 359),
   };
 }
 
@@ -695,6 +786,7 @@ function normalizeToken(token: Partial<TokenData>): TokenData {
     typeToken: token.typeToken === "ESPADACHIN" ? "ESPADACHIN" : "ARQUERO",
     nationId: typeof token.nationId === "string" ? token.nationId : null,
     nationEraId: typeof token.nationEraId === "string" ? token.nationEraId : null,
+    skinId: typeof token.skinId === "string" ? token.skinId : null,
     isEditedInUnit: Boolean(token.isEditedInUnit),
   };
 }

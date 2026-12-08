@@ -25,6 +25,7 @@ import {
   getTokenDamageValue,
 } from "./gameLogic";
 import {
+  listSavedSkins,
   loadNations,
   loadSavedUnits,
   loadTeamNations,
@@ -42,6 +43,7 @@ import {
   type BattleBackgroundImageMode,
   type BattleData,
   type BattleSummary,
+  type SavedSkinData,
   type UserLibraryData,
 } from "./storage";
 import { auth } from "./firebase";
@@ -80,6 +82,7 @@ const emptyTokenForm: TokenFormData = {
   typeToken: "ARQUERO",
   nationId: "",
   nationEraId: "",
+  skinId: "",
 };
 
 const tokenTypes: TokenType[] = ["ARQUERO", "ESPADACHIN"];
@@ -111,6 +114,7 @@ function randomTokenForm(): TokenFormData {
     typeToken: pick(tokenTypes),
     nationId: "",
     nationEraId: "",
+    skinId: "",
   };
 }
 const CELL_SIZE = 44;
@@ -369,6 +373,7 @@ export default function App({ user }: AppProps) {
   const [gridWidthDraft, setGridWidthDraft] = useState(String(grid.width));
   const [gridHeightDraft, setGridHeightDraft] = useState(String(grid.height));
   const [pendingGridSize, setPendingGridSize] = useState<PendingGridSize | null>(null);
+  const [savedSkins, setSavedSkins] = useState<SavedSkinData[]>([]);
   const [status, setStatus] = useState("Listo");
   const [isUserLibraryReady, setIsUserLibraryReady] = useState(false);
 
@@ -598,6 +603,13 @@ export default function App({ user }: AppProps) {
     });
   }, [isUserLibraryReady, nations, savedUnits, tokens, user.uid]);
   useEffect(() => saveTeamNations(teamNations, user.uid), [teamNations, user.uid]);
+  useEffect(() => {
+    let isCancelled = false;
+    listSavedSkins(user.uid)
+      .then((loaded) => { if (!isCancelled) setSavedSkins(loaded); })
+      .catch((error) => console.error("No se pudieron cargar las skins guardadas", error));
+    return () => { isCancelled = true; };
+  }, [user.uid]);
   useEffect(() => {
     if (appScreen !== "game") return;
 
@@ -2736,7 +2748,7 @@ export default function App({ user }: AppProps) {
     rulerCursorPosition ?? (rulerEnd ? getCellCenter(rulerEnd, grid) : null);
 
   if (appScreen === "skins") {
-    return <SkinCreator l={l} userId={user.uid} onBack={() => setAppScreen("home")} />;
+    return <SkinCreator l={l} userId={user.uid} savedSkins={savedSkins} onSavedSkinsChange={setSavedSkins} onBack={() => setAppScreen("home")} />;
   }
 
   return (
@@ -4212,7 +4224,7 @@ export default function App({ user }: AppProps) {
               <button onClick={() => setTokenForm(randomTokenForm())}>{l("Aleatorio")}</button>
               <button onClick={() => setIsTokenCreatorOpen(false)}>{l("Cerrar")}</button>
             </div>
-            <TokenForm form={tokenForm} language={language} nations={nations} onChange={setTokenForm} />
+            <TokenForm form={tokenForm} language={language} nations={nations} savedSkins={savedSkins} onChange={setTokenForm} />
             <div className="buttonRow">
               <button className="primary" onClick={createToken}>
                 {l("Crear token")}
@@ -4627,7 +4639,7 @@ export default function App({ user }: AppProps) {
                   ? l("Editar token guardado")
                   : l("Editar token colocado")}
             </h2>
-            <TokenForm form={editForm} language={language} nations={nations} onChange={setEditForm} includeCurrentValues />
+            <TokenForm form={editForm} language={language} nations={nations} savedSkins={savedSkins} onChange={setEditForm} includeCurrentValues />
             <p className="warningText">
               {editingToken.scope === "template"
                 ? l("Los tokens colocados que no hayan sido editados dentro de una unidad se actualizarán con esta plantilla.")
@@ -4742,17 +4754,21 @@ function TokenForm({
   form,
   language,
   nations,
+  savedSkins,
   onChange,
   includeCurrentValues = false,
 }: {
   form: TokenFormData;
   language: Language;
   nations: NationData[];
+  savedSkins: SavedSkinData[];
   onChange: (form: TokenFormData) => void;
   includeCurrentValues?: boolean;
 }) {
   const l = (value: string) => translateLiteral(value, language);
   const selectedNation = nations.find((nation) => nation.id === form.nationId) ?? null;
+  const [isSkinPickerOpen, setIsSkinPickerOpen] = useState(false);
+  const selectedSkin = savedSkins.find((skin) => skin.id === form.skinId) ?? null;
 
   function update(field: keyof TokenFormData, value: string) {
     onChange({ ...form, [field]: value });
@@ -4761,6 +4777,11 @@ function TokenForm({
   function updateNation(nationId: string) {
     const nation = nations.find((item) => item.id === nationId) ?? null;
     onChange({ ...form, nationId, nationEraId: nation?.eras[0]?.id ?? "" });
+  }
+
+  function selectSkin(skinId: string) {
+    onChange({ ...form, skinId });
+    setIsSkinPickerOpen(false);
   }
 
   return (
@@ -4894,8 +4915,65 @@ function TokenForm({
           </select>
         </label>
       </div>
+      <div className="tokenFormSkinField">
+        <strong>{l("Skin")}</strong>
+        <div className="tokenFormSkinRow">
+          <span className="tokenFormSkinName">
+            {selectedSkin ? selectedSkin.name : l("Sin skin")}
+          </span>
+          <button type="button" onClick={() => setIsSkinPickerOpen(true)}>
+            {l("Elegir skin")}
+          </button>
+          {form.skinId && (
+            <button type="button" onClick={() => selectSkin("")}>
+              {l("Quitar")}
+            </button>
+          )}
+        </div>
+        {selectedSkin && (
+          <small className="tokenFormSkinStats">
+            {formatSkinStatsInline(selectedSkin, l)}
+          </small>
+        )}
+      </div>
+      {isSkinPickerOpen && (
+        <div className="modalBackdrop" onMouseDown={() => setIsSkinPickerOpen(false)}>
+          <div className="modalPanel skinPickerModal" onMouseDown={(event) => event.stopPropagation()}>
+            <div className="modalHeader">
+              <h2>{l("Elegir skin")}</h2>
+              <button onClick={() => setIsSkinPickerOpen(false)}>{l("Cerrar")}</button>
+            </div>
+            {savedSkins.length === 0 ? (
+              <p className="emptyText">{l("No hay skins guardadas. Crea una en el creador de skins.")}</p>
+            ) : (
+              <div className="skinPickerList">
+                {savedSkins.map((skin) => (
+                  <button
+                    key={skin.id}
+                    className={`skinPickerItem${skin.id === form.skinId ? " selected" : ""}`}
+                    onClick={() => selectSkin(skin.id)}
+                  >
+                    <strong>{skin.name}</strong>
+                    <small>{skin.entries.length} {l(skin.entries.length === 1 ? "accesorio" : "accesorios")}</small>
+                    <small>{formatSkinStatsInline(skin, l)}</small>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
+}
+
+function formatSkinStatsInline(skin: SavedSkinData, l: (value: string) => string) {
+  const parts: string[] = [];
+  if (skin.totalArmorBonus) parts.push(`+${skin.totalArmorBonus} ${l("armadura")}`);
+  if (skin.totalArmorPenalty) parts.push(`-${skin.totalArmorPenalty} ${l("armadura")}`);
+  if (skin.totalSpeedBonus) parts.push(`+${skin.totalSpeedBonus} ${l("velocidad")}`);
+  if (skin.totalSpeedPenalty) parts.push(`-${skin.totalSpeedPenalty} ${l("velocidad")}`);
+  return parts.join(" · ") || l("Sin modificadores");
 }
 
 function setBrushHeight(grid: GridState, centerCell: Point, height: number, brushSize: number): GridState {

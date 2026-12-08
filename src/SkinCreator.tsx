@@ -9,10 +9,14 @@ import {
 } from "./SkinAccessoryPlacement";
 import { SkinAccessoryVariantPicker } from "./SkinAccessoryVariantPicker";
 import {
+  deleteSavedSkin,
+  listSavedSkins,
   listSkinAccessories,
+  saveSavedSkin,
   saveSkinAccessory,
   saveSkinAccessoryVariant,
   SkinAccessorySaveError,
+  type SavedSkinData,
   type SkinAccessoryData,
   type SkinAccessoryLayer,
   type SkinAccessoryLook,
@@ -23,6 +27,8 @@ import {
 type SkinCreatorProps = {
   l: (value: string) => string;
   userId: string;
+  savedSkins: SavedSkinData[];
+  onSavedSkinsChange: (skins: SavedSkinData[]) => void;
   onBack: () => void;
 };
 
@@ -37,6 +43,7 @@ type AccessoryForm = {
   offsetX: number;
   offsetY: number;
   scale: number;
+  rotation: number;
 };
 
 const emptyAccessoryForm: AccessoryForm = {
@@ -50,6 +57,7 @@ const emptyAccessoryForm: AccessoryForm = {
   offsetX: 0,
   offsetY: 0,
   scale: 1,
+  rotation: 0,
 };
 
 function parseStat(value: string) {
@@ -69,6 +77,7 @@ function lookToForm(look: SkinAccessoryLook): AccessoryForm {
     offsetX: look.offsetX,
     offsetY: look.offsetY,
     scale: look.scale,
+    rotation: look.rotation,
   };
 }
 
@@ -87,6 +96,7 @@ function formToLook(form: AccessoryForm, previous: SkinAccessoryLook | null): Sk
     offsetX: form.offsetX,
     offsetY: form.offsetY,
     scale: form.scale,
+    rotation: form.rotation,
   };
 }
 
@@ -141,6 +151,15 @@ function describeSaveError(error: unknown, l: (value: string) => string): string
   return [`${l("Detalle")}: ${error instanceof Error ? error.message : String(error)}`];
 }
 
+function formatSkinStats(skin: SavedSkinData, l: (value: string) => string) {
+  const parts: string[] = [];
+  if (skin.totalArmorBonus) parts.push(`+${skin.totalArmorBonus} ${l("armadura")}`);
+  if (skin.totalArmorPenalty) parts.push(`-${skin.totalArmorPenalty} ${l("armadura")}`);
+  if (skin.totalSpeedBonus) parts.push(`+${skin.totalSpeedBonus} ${l("velocidad")}`);
+  if (skin.totalSpeedPenalty) parts.push(`-${skin.totalSpeedPenalty} ${l("velocidad")}`);
+  return parts.join(" · ") || l("Sin modificadores");
+}
+
 function formatAccessoryStats(accessory: SkinAccessoryLook, l: (value: string) => string) {
   const parts: string[] = [];
   if (accessory.armorBonus) parts.push(`+${accessory.armorBonus} ${l("armadura")}`);
@@ -170,10 +189,15 @@ const SKIN_BODY_PARTS: { id: SkinBodyPart; label: string; icon: string }[] = [
   { id: "feet", label: "Pies", icon: "part-feet" },
 ];
 
-export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
+export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack }: SkinCreatorProps) {
   const [selectedPart, setSelectedPart] = useState<SkinBodyPart | null>(null);
   const [accessories, setAccessories] = useState<SkinAccessoryData[]>([]);
   const [isAccessoryModalOpen, setIsAccessoryModalOpen] = useState(false);
+  const [isSaveSkinModalOpen, setIsSaveSkinModalOpen] = useState(false);
+  const [skinNameDraft, setSkinNameDraft] = useState("");
+  const [editingSkinId, setEditingSkinId] = useState<string | null>(null);
+  const [isSavingSkin, setIsSavingSkin] = useState(false);
+  const [skinSaveError, setSkinSaveError] = useState<string | null>(null);
   const [accessoryForm, setAccessoryForm] = useState<AccessoryForm>(emptyAccessoryForm);
   const [isSavingAccessory, setIsSavingAccessory] = useState(false);
   const [accessoryError, setAccessoryError] = useState<string[] | null>(null);
@@ -224,10 +248,10 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
   }
 
   function openAddVariantModal(accessory: SkinAccessoryData) {
-    // Se parte de la posicion y tamaño del original, que suele ser donde tambien va la variante.
+    // Se parte de la posicion, tamaño y rotacion del original, que suele ser donde tambien va la variante.
     openFormModal(
       { kind: "variant", accessory, variant: null },
-      { ...emptyAccessoryForm, offsetX: accessory.offsetX, offsetY: accessory.offsetY, scale: accessory.scale },
+      { ...emptyAccessoryForm, offsetX: accessory.offsetX, offsetY: accessory.offsetY, scale: accessory.scale, rotation: accessory.rotation },
     );
   }
 
@@ -253,6 +277,7 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
       offsetX: transform.offsetX,
       offsetY: transform.offsetY,
       scale: transform.scale,
+      rotation: transform.rotation,
     }));
     setIsPlacementModalOpen(false);
   }
@@ -279,6 +304,89 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
       if (current.variantId === variantId) return previous.filter((item) => item.accessoryId !== accessoryId);
       return previous.map((item) => (item.accessoryId === accessoryId ? { accessoryId, variantId } : item));
     });
+  }
+
+  function moveEquipped(index: number, direction: -1 | 1) {
+    setEquipped((previous) => {
+      const target = index + direction;
+      if (target < 0 || target >= previous.length) return previous;
+      const next = [...previous];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  }
+
+  function computeSkinStats() {
+    let totalArmorBonus = 0;
+    let totalArmorPenalty = 0;
+    let totalSpeedBonus = 0;
+    let totalSpeedPenalty = 0;
+    for (const { accessoryId, variantId } of equipped) {
+      const accessory = accessories.find((a) => a.id === accessoryId);
+      if (!accessory) continue;
+      const variant = variantId ? accessory.variants.find((v) => v.id === variantId) : null;
+      const look = variant ?? accessory;
+      totalArmorBonus += look.armorBonus;
+      totalArmorPenalty += look.armorPenalty;
+      totalSpeedBonus += look.speedBonus;
+      totalSpeedPenalty += look.speedPenalty;
+    }
+    return { totalArmorBonus, totalArmorPenalty, totalSpeedBonus, totalSpeedPenalty };
+  }
+
+  function openSaveSkinModal(existingSkinId?: string) {
+    const existingSkin = existingSkinId ? savedSkins.find((s) => s.id === existingSkinId) : null;
+    setSkinNameDraft(existingSkin?.name ?? "");
+    setEditingSkinId(existingSkinId ?? null);
+    setSkinSaveError(null);
+    setIsSaveSkinModalOpen(true);
+  }
+
+  async function submitSaveSkin() {
+    const name = skinNameDraft.trim();
+    if (!name) {
+      setSkinSaveError(l("La skin necesita un nombre."));
+      return;
+    }
+    if (equipped.length === 0) {
+      setSkinSaveError(l("Equipa al menos un accesorio."));
+      return;
+    }
+    setIsSavingSkin(true);
+    setSkinSaveError(null);
+    try {
+      const stats = computeSkinStats();
+      const saved = await saveSavedSkin(userId, {
+        id: editingSkinId ?? "",
+        name,
+        entries: equipped.map(({ accessoryId, variantId }) => ({ accessoryId, variantId })),
+        ...stats,
+      });
+      onSavedSkinsChange(
+        editingSkinId
+          ? savedSkins.map((s) => (s.id === saved.id ? saved : s))
+          : [...savedSkins, saved],
+      );
+      setIsSaveSkinModalOpen(false);
+    } catch (error) {
+      console.error("No se pudo guardar la skin", error);
+      setSkinSaveError(`${l("No se pudo guardar la skin.")}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setIsSavingSkin(false);
+    }
+  }
+
+  function loadSkin(skin: SavedSkinData) {
+    setEquipped(skin.entries.map(({ accessoryId, variantId }) => ({ accessoryId, variantId })));
+  }
+
+  async function handleDeleteSkin(skinId: string) {
+    try {
+      await deleteSavedSkin(userId, skinId);
+      onSavedSkinsChange(savedSkins.filter((s) => s.id !== skinId));
+    } catch (error) {
+      console.error("No se pudo eliminar la skin", error);
+    }
   }
 
   async function submitAccessory() {
@@ -353,6 +461,43 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
             </button>
           ))}
         </nav>
+
+        <div className="skinSavedSection">
+          <div className="skinSavedHeader">
+            <h3>{l("Skins guardadas")}</h3>
+            <button
+              className="primary"
+              disabled={equipped.length === 0}
+              onClick={() => openSaveSkinModal()}
+              title={equipped.length === 0 ? l("Equipa al menos un accesorio.") : undefined}
+            >
+              + {l("Guardar skin")}
+            </button>
+          </div>
+          {savedSkins.length === 0 ? (
+            <p className="emptyText">{l("No hay skins guardadas.")}</p>
+          ) : (
+            <div className="skinSavedList">
+              {savedSkins.map((skin) => (
+                <div className="skinSavedItem" key={skin.id}>
+                  <button className="skinSavedItemMain" onClick={() => loadSkin(skin)}>
+                    <strong>{skin.name}</strong>
+                    <small>{formatSkinStats(skin, l)}</small>
+                    <small>{skin.entries.length} {l(skin.entries.length === 1 ? "accesorio" : "accesorios")}</small>
+                  </button>
+                  <div className="skinSavedItemActions">
+                    <button onClick={() => openSaveSkinModal(skin.id)} title={l("Sobrescribir")}>
+                      {l("Sobrescribir")}
+                    </button>
+                    <button onClick={() => void handleDeleteSkin(skin.id)} title={l("Eliminar")}>
+                      {l("Eliminar")}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </aside>
 
       <section className="skinCreatorStage">
@@ -387,6 +532,44 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
               ),
           )}
         </div>
+        {equipped.length >= 2 && (
+          <div className="skinLayerOrder">
+            <small className="skinLayerOrderLabel">{l("Orden de capas")}</small>
+            <div className="skinLayerOrderList">
+              {[...equipped].reverse().map(({ accessoryId, variantId }) => {
+                const accessory = accessories.find((a) => a.id === accessoryId);
+                if (!accessory) return null;
+                const variant = variantId ? accessory.variants.find((v) => v.id === variantId) : null;
+                const look = variant ?? accessory;
+                const realIndex = equipped.findIndex((e) => e.accessoryId === accessoryId);
+                const isFirst = realIndex === equipped.length - 1;
+                const isLast = realIndex === 0;
+                return (
+                  <div className="skinLayerOrderItem" key={accessoryId}>
+                    <button
+                      className="skinLayerOrderArrow"
+                      disabled={isFirst}
+                      onClick={() => moveEquipped(realIndex, 1)}
+                    >
+                      &lsaquo;
+                    </button>
+                    <div className="skinLayerOrderContent">
+                      <AccessoryThumb className="skinLayerOrderThumb" imageFront={look.imageFront} imageBack={look.imageBack} />
+                      <small>{accessory.name}</small>
+                    </div>
+                    <button
+                      className="skinLayerOrderArrow"
+                      disabled={isLast}
+                      onClick={() => moveEquipped(realIndex, -1)}
+                    >
+                      &rsaquo;
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
 
       <aside className="skinCreatorPanel">
@@ -517,6 +700,7 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
                 <small>
                   {l("Tamaño")}: {Math.round(accessoryForm.scale * 100)}% ·{" "}
                   {accessoryForm.offsetX === 0 && accessoryForm.offsetY === 0 ? l("Centrado") : l("Desplazado")}
+                  {(accessoryForm.rotation || 0) !== 0 && ` · ${l("Rotacion")}: ${accessoryForm.rotation}°`}
                 </small>
               </div>
               <button
@@ -612,10 +796,39 @@ export function SkinCreator({ l, userId, onBack }: SkinCreatorProps) {
             offsetX: accessoryForm.offsetX,
             offsetY: accessoryForm.offsetY,
             scale: accessoryForm.scale,
+            rotation: accessoryForm.rotation,
           }}
           onApply={applyAccessoryPlacement}
           onCancel={() => setIsPlacementModalOpen(false)}
         />
+      )}
+
+      {isSaveSkinModalOpen && (
+        <div className="modalBackdrop" onMouseDown={() => !isSavingSkin && setIsSaveSkinModalOpen(false)}>
+          <div className="modalPanel skinSaveModal" onMouseDown={(event) => event.stopPropagation()}>
+            <div className="modalHeader">
+              <h2>{editingSkinId ? l("Sobrescribir skin") : l("Guardar skin")}</h2>
+              <button disabled={isSavingSkin} onClick={() => setIsSaveSkinModalOpen(false)}>
+                {l("Cerrar")}
+              </button>
+            </div>
+            <label>
+              {l("Nombre")}
+              <input
+                autoFocus
+                value={skinNameDraft}
+                onChange={(event) => setSkinNameDraft(event.target.value)}
+              />
+            </label>
+            <p className="skinSaveModalInfo">
+              {equipped.length} {l(equipped.length === 1 ? "accesorio" : "accesorios")} · {formatSkinStats({ totalArmorBonus: 0, totalArmorPenalty: 0, totalSpeedBonus: 0, totalSpeedPenalty: 0, ...computeSkinStats(), id: "", name: "", entries: [] }, l)}
+            </p>
+            {skinSaveError && <p className="skinAccessoryError">{skinSaveError}</p>}
+            <button className="primary" disabled={isSavingSkin} onClick={() => void submitSaveSkin()}>
+              {isSavingSkin ? l("Guardando...") : editingSkinId ? l("Sobrescribir") : l("Guardar skin")}
+            </button>
+          </div>
+        </div>
       )}
     </main>
   );

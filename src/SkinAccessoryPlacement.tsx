@@ -3,12 +3,13 @@ import mannequinBackgroundImage from "./Images/SkinMannequin.png";
 import mannequinCutoutImage from "./Images/SkinMannequinCutout.png";
 import { SKIN_ACCESSORY_MAX_SCALE, SKIN_ACCESSORY_MIN_SCALE } from "./storage";
 
-export type AccessoryTransform = { offsetX: number; offsetY: number; scale: number };
+export type AccessoryTransform = { offsetX: number; offsetY: number; scale: number; rotation: number };
 
 // translate en % se calcula sobre el tamaño de la propia capa, que ocupa todo el maniqui,
 // asi que la posicion es la misma en el editor y en el escenario aunque tengan distinto tamaño.
-export function getAccessoryTransformStyle({ offsetX, offsetY, scale }: AccessoryTransform): CSSProperties {
-  return { transform: `translate(${offsetX}%, ${offsetY}%) scale(${scale})` };
+export function getAccessoryTransformStyle(t: AccessoryTransform): CSSProperties {
+  const r = t.rotation || 0;
+  return { transform: `translate(${t.offsetX}%, ${t.offsetY}%) scale(${t.scale})${r ? ` rotate(${r}deg)` : ""}` };
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -41,6 +42,14 @@ type PlacementDrag =
       anchor: { x: number; y: number };
       anchorPx: { x: number; y: number };
       diagonalPx: { x: number; y: number };
+    }
+  | {
+      kind: "rotate";
+      pointerId: number;
+      origin: AccessoryTransform;
+      // Centro del accesorio en px dentro del lienzo para calcular el angulo.
+      centerPx: { x: number; y: number };
+      startAngle: number;
     };
 
 function loadImageElement(source: string) {
@@ -138,6 +147,7 @@ export function AccessoryPlacementEditor({ imageFront, imageBack, transform, onC
   const visibleRect = useVisibleRect(imageFront, imageBack);
   const transformStyle = getAccessoryTransformStyle(transform);
   const { offsetX, offsetY, scale } = transform;
+  const rotation = transform.rotation || 0;
 
   const frame = {
     left: applyTransform(visibleRect.x0, offsetX, scale) * 100,
@@ -145,6 +155,9 @@ export function AccessoryPlacementEditor({ imageFront, imageBack, transform, onC
     right: applyTransform(visibleRect.x1, offsetX, scale) * 100,
     bottom: applyTransform(visibleRect.y1, offsetY, scale) * 100,
   };
+  // Centro de la imagen transformada (punto alrededor del cual rota CSS con transform-origin: center).
+  const frameCenterX = applyTransform(0.5, offsetX, scale) * 100;
+  const frameCenterY = applyTransform(0.5, offsetY, scale) * 100;
 
   // Listener nativo (no pasivo) para que la rueda haga zoom sin desplazar el modal.
   useEffect(() => {
@@ -154,10 +167,7 @@ export function AccessoryPlacementEditor({ imageFront, imageBack, transform, onC
       event.preventDefault();
       const { transform: current, onChange: change } = latestRef.current;
       const factor = event.deltaY < 0 ? 1.05 : 1 / 1.05;
-      change({
-        ...current,
-        scale: clamp(current.scale * factor, SKIN_ACCESSORY_MIN_SCALE, SKIN_ACCESSORY_MAX_SCALE),
-      });
+      change({ ...current, scale: clamp(current.scale * factor, SKIN_ACCESSORY_MIN_SCALE, SKIN_ACCESSORY_MAX_SCALE) });
     };
     canvas.addEventListener("wheel", handleWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", handleWheel);
@@ -167,7 +177,22 @@ export function AccessoryPlacementEditor({ imageFront, imageBack, transform, onC
     if (event.button !== 0) return;
     const canvas = event.currentTarget;
     canvas.setPointerCapture(event.pointerId);
-    const corner = (event.target as HTMLElement).dataset.corner as Corner | undefined;
+    const target = event.target as HTMLElement;
+    const corner = target.dataset.corner as Corner | undefined;
+    const isRotateHandle = target.dataset.role === "rotate";
+
+    if (isRotateHandle) {
+      const box = canvas.getBoundingClientRect();
+      const centerPx = {
+        x: applyTransform(0.5, offsetX, scale) * box.width,
+        y: applyTransform(0.5, offsetY, scale) * box.height,
+      };
+      const pointerX = event.clientX - box.left;
+      const pointerY = event.clientY - box.top;
+      const startAngle = Math.atan2(pointerY - centerPx.y, pointerX - centerPx.x) * (180 / Math.PI);
+      dragRef.current = { kind: "rotate", pointerId: event.pointerId, origin: transform, centerPx, startAngle };
+      return;
+    }
 
     if (!corner) {
       dragRef.current = { kind: "move", pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, origin: transform };
@@ -214,6 +239,18 @@ export function AccessoryPlacementEditor({ imageFront, imageBack, transform, onC
       return;
     }
 
+    if (drag.kind === "rotate") {
+      const pointerX = event.clientX - box.left;
+      const pointerY = event.clientY - box.top;
+      const currentAngle = Math.atan2(pointerY - drag.centerPx.y, pointerX - drag.centerPx.x) * (180 / Math.PI);
+      const delta = currentAngle - drag.startAngle;
+      let nextRotation = (((drag.origin.rotation || 0) + delta) % 360 + 360) % 360;
+      // Snap a 0 cuando esta cerca para facilitar volver al angulo original.
+      if (nextRotation > 355 || nextRotation < 5) nextRotation = 0;
+      onChange({ ...drag.origin, rotation: Math.round(nextRotation) });
+      return;
+    }
+
     // Escala uniforme: se proyecta el puntero sobre la diagonal esquina fija -> esquina arrastrada.
     const pointer = { x: event.clientX - box.left - drag.anchorPx.x, y: event.clientY - box.top - drag.anchorPx.y };
     const diagonalLengthSquared = drag.diagonalPx.x ** 2 + drag.diagonalPx.y ** 2;
@@ -224,6 +261,7 @@ export function AccessoryPlacementEditor({ imageFront, imageBack, transform, onC
     const anchorFraction = { x: drag.anchorPx.x / box.width, y: drag.anchorPx.y / box.height };
 
     onChange({
+      ...drag.origin,
       scale: nextScale,
       offsetX: clamp((anchorFraction.x - 0.5 - (drag.anchor.x - 0.5) * nextScale) * 100, -100, 100),
       offsetY: clamp((anchorFraction.y - 0.5 - (drag.anchor.y - 0.5) * nextScale) * 100, -100, 100),
@@ -248,17 +286,22 @@ export function AccessoryPlacementEditor({ imageFront, imageBack, transform, onC
         <img className="skinCreatorLayer" src={mannequinCutoutImage} alt="" draggable={false} />
         {imageFront && <img className="skinCreatorLayer" style={transformStyle} src={imageFront} alt="" draggable={false} />}
         <div
-          className="skinAccessoryFrame"
+          className="skinAccessoryFrameWrapper"
           style={{
             left: `${frame.left}%`,
             top: `${frame.top}%`,
             width: `${frame.right - frame.left}%`,
             height: `${frame.bottom - frame.top}%`,
+            transformOrigin: `${((frameCenterX - frame.left) / (frame.right - frame.left)) * 100}% ${((frameCenterY - frame.top) / (frame.bottom - frame.top)) * 100}%`,
+            transform: rotation ? `rotate(${rotation}deg)` : undefined,
           }}
         >
-          {CORNERS.map((corner) => (
-            <span key={corner} className={`skinAccessoryHandle ${corner}`} data-corner={corner} />
-          ))}
+          <div className="skinAccessoryFrame">
+            {CORNERS.map((corner) => (
+              <span key={corner} className={`skinAccessoryHandle ${corner}`} data-corner={corner} />
+            ))}
+            <span className="skinAccessoryRotateHandle" data-role="rotate" />
+          </div>
         </div>
       </div>
   );
@@ -294,14 +337,15 @@ export function AccessoryPlacementModal({
           </button>
         </div>
         <p className="skinPlacementHint">
-          {l("Arrastra el accesorio sobre el maniqui para moverlo y tira de las esquinas para cambiar su tamaño.")}
+          {l("Arrastra el accesorio para moverlo, tira de las esquinas para cambiar su tamaño y usa el asa circular para rotarlo.")}
         </p>
         <AccessoryPlacementEditor imageFront={imageFront} imageBack={imageBack} transform={draft} onChange={setDraft} />
         <div className="skinPlacementFooter">
           <span>
             {l("Tamaño")}: {Math.round(draft.scale * 100)}%
+            {(draft.rotation || 0) !== 0 && ` · ${l("Rotacion")}: ${draft.rotation}°`}
           </span>
-          <button type="button" onClick={() => setDraft({ offsetX: 0, offsetY: 0, scale: 1 })}>
+          <button type="button" onClick={() => setDraft({ offsetX: 0, offsetY: 0, scale: 1, rotation: 0 })}>
             {l("Restablecer")}
           </button>
           <button type="button" className="primary" onClick={() => onApply(draft)}>

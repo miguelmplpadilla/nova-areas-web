@@ -111,6 +111,7 @@ export function createTokenFromForm(form: TokenFormData): TokenData | null {
     typeToken: form.typeToken,
     nationId: form.nationId || undefined,
     nationEraId: form.nationEraId || undefined,
+    skinId: form.skinId || null,
     isEditedInUnit: false,
   };
 }
@@ -132,6 +133,7 @@ export function tokenToForm(token: TokenData): TokenFormData {
     typeToken: token.typeToken,
     nationId: token.nationId ?? "",
     nationEraId: token.nationEraId ?? "",
+    skinId: token.skinId ?? "",
   };
 }
 
