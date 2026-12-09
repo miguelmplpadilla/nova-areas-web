@@ -1,4 +1,4 @@
-import type { GridState, Point, SavedUnitData, Team, TokenData, TokenFormData, UnitData } from "./types";
+import type { GridState, Point, SavedUnitData, SkinStatTotals, Team, TokenData, TokenFormData, UnitData } from "./types";
 
 export const MAX_LAYERS = 10;
 export const MAX_UNIT_BLOCKS = 4;
@@ -45,14 +45,66 @@ export function rollDice(count: number, faces: number): number {
   return total;
 }
 
+// Daño de la skin que se suma a cada tirada de dados (sin dados ya esta incluido en `damage`).
+export function getTokenDiceBonus(token: TokenData): number {
+  return token.useDice ? token.skinModifiers?.damage ?? 0 : 0;
+}
+
 export function getTokenDamageValue(token: TokenData): number {
   if (token.useDice) {
-    return token.diceCount * ((token.diceFaces + 1) / 2);
+    return token.diceCount * ((token.diceFaces + 1) / 2) + getTokenDiceBonus(token);
   }
   return token.damage;
 }
 
-export function createTokenFromForm(form: TokenFormData): TokenData | null {
+// Valor base y lo que suma/resta la skin aparte. Ej: total 29 con +9 -> "20+9"; total 3 con -1 -> "4-1".
+export function formatWithSkin(total: number, skinDelta: number | undefined): string {
+  const delta = skinDelta ?? 0;
+  if (!delta) return String(total);
+  return `${total - delta}${delta > 0 ? "+" : "-"}${Math.abs(delta)}`;
+}
+
+export function formatTokenDamage(token: TokenData): string {
+  if (token.useDice) {
+    const bonus = getTokenDiceBonus(token);
+    return `${token.diceCount}d${token.diceFaces}${bonus ? `+${bonus}` : ""}`;
+  }
+  return formatWithSkin(token.damage, token.skinModifiers?.damage);
+}
+
+/**
+ * Valores finales del token al aplicar los totales de una skin sobre los valores base del formulario.
+ * Nunca bajan de 0; los modificadores devueltos son lo que realmente se sumo/resto.
+ */
+export function applySkinToBaseStats(
+  base: { baseArmor: number; currentArmor: number; damage: number; speed: number; aim: number; useDice: boolean },
+  skin: SkinStatTotals | null,
+) {
+  const armor = skin ? skin.totalArmorBonus - skin.totalArmorPenalty : 0;
+  const speed = skin ? skin.totalSpeedBonus - skin.totalSpeedPenalty : 0;
+  const damage = skin ? skin.totalDamage : 0;
+  const range = skin ? skin.totalRange : 0;
+  const final = {
+    baseArmor: Math.max(0, base.baseArmor + armor),
+    currentArmor: Math.max(0, base.currentArmor + armor),
+    damage: base.useDice ? base.damage : Math.max(0, base.damage + damage),
+    speed: Math.max(0, base.speed + speed),
+    // El formulario no deja pasar de 100 de alcance; con la skin tampoco.
+    aim: Math.min(100, Math.max(0, base.aim + range)),
+  };
+  const skinModifiers = skin
+    ? {
+        baseArmor: final.baseArmor - base.baseArmor,
+        currentArmor: final.currentArmor - base.currentArmor,
+        damage: base.useDice ? damage : final.damage - base.damage,
+        speed: final.speed - base.speed,
+        aim: final.aim - base.aim,
+      }
+    : null;
+  return { ...final, skinModifiers };
+}
+
+export function createTokenFromForm(form: TokenFormData, skin: SkinStatTotals | null = null): TokenData | null {
   const baseLife = parseNumber(form.baseLife);
   const currentLife = parseNumber(form.currentLife || form.baseLife);
   const baseArmor = parseNumber(form.baseArmor);
@@ -62,6 +114,7 @@ export function createTokenFromForm(form: TokenFormData): TokenData | null {
   const diceCount = parseNumber(form.diceCount) ?? 0;
   const diceFaces = parseNumber(form.diceFaces) ?? 0;
   const damage = parseNumber(form.damage);
+  const speed = form.speed.trim() ? parseNumber(form.speed) : 0;
   const aim = parseNumber(form.aim);
   const accuracy = parseNumber(form.accuracy);
 
@@ -72,6 +125,8 @@ export function createTokenFromForm(form: TokenFormData): TokenData | null {
     baseArmor === null ||
     currentArmor === null ||
     baseArmorDurability === null ||
+    speed === null ||
+    speed < 0 ||
     aim === null ||
     accuracy === null ||
     baseLife < 0 ||
@@ -94,19 +149,26 @@ export function createTokenFromForm(form: TokenFormData): TokenData | null {
     if (damage === null || damage < 0) return null;
   }
 
+  const withSkin = applySkinToBaseStats(
+    { baseArmor, currentArmor, damage: damage ?? 0, speed, aim, useDice },
+    form.skinId ? skin : null,
+  );
+
   return {
     id: createId(),
     nameToken: form.nameToken.trim(),
     baseLife,
     currentLife,
-    baseArmor,
-    currentArmor,
+    baseArmor: withSkin.baseArmor,
+    currentArmor: withSkin.currentArmor,
     baseArmorDurability,
-    damage: damage ?? 0,
+    damage: withSkin.damage,
+    speed: withSkin.speed,
+    skinModifiers: withSkin.skinModifiers,
     useDice,
     diceCount,
     diceFaces,
-    aim,
+    aim: withSkin.aim,
     accuracy,
     typeToken: form.typeToken,
     nationId: form.nationId || undefined,
@@ -116,19 +178,23 @@ export function createTokenFromForm(form: TokenFormData): TokenData | null {
   };
 }
 
+// El formulario siempre muestra los valores base (sin la skin), para que al volver a guardar no se sume dos veces.
 export function tokenToForm(token: TokenData): TokenFormData {
+  const modifiers = token.skinModifiers;
+  const baseArmor = Math.max(0, token.baseArmor - (modifiers?.baseArmor ?? 0));
   return {
     nameToken: token.nameToken,
     baseLife: String(token.baseLife),
     currentLife: String(token.currentLife),
-    baseArmor: String(token.baseArmor),
-    currentArmor: String(token.currentArmor),
-    baseArmorDurability: String(token.baseArmorDurability ?? (token.baseArmor > 0 ? 1 : 0)),
-    damage: String(token.damage),
+    baseArmor: String(baseArmor),
+    currentArmor: String(Math.max(0, token.currentArmor - (modifiers?.currentArmor ?? 0))),
+    baseArmorDurability: String(token.baseArmorDurability ?? (baseArmor > 0 ? 1 : 0)),
+    damage: String(token.useDice ? token.damage : Math.max(0, token.damage - (modifiers?.damage ?? 0))),
+    speed: String(Math.max(0, (token.speed ?? 0) - (modifiers?.speed ?? 0))),
     useDice: String(token.useDice ?? false),
     diceCount: String(token.diceCount ?? 0),
     diceFaces: String(token.diceFaces ?? 0),
-    aim: String(token.aim),
+    aim: String(Math.max(0, token.aim - (modifiers?.aim ?? 0))),
     accuracy: String(token.accuracy),
     typeToken: token.typeToken,
     nationId: token.nationId ?? "",
@@ -137,8 +203,8 @@ export function tokenToForm(token: TokenData): TokenFormData {
   };
 }
 
-export function applyFormToToken(token: TokenData, form: TokenFormData): TokenData | null {
-  const parsed = createTokenFromForm(form);
+export function applyFormToToken(token: TokenData, form: TokenFormData, skin: SkinStatTotals | null = null): TokenData | null {
+  const parsed = createTokenFromForm(form, skin);
   if (!parsed) return null;
 
   return {

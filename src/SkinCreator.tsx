@@ -1,22 +1,19 @@
-import { useEffect, useState } from "react";
-import mannequinBackgroundImage from "./Images/SkinMannequin.png";
-import mannequinCutoutImage from "./Images/SkinMannequinCutout.png";
-import {
-  AccessoryPlacementModal,
-  AccessoryThumb,
-  getAccessoryTransformStyle,
-  type AccessoryTransform,
-} from "./SkinAccessoryPlacement";
+import { useState, type Dispatch, type SetStateAction } from "react";
+import { AccessoryPlacementModal, AccessoryThumb, type AccessoryTransform } from "./SkinAccessoryPlacement";
+import { formatSkinStats, getLiveSkinStats, resolveSkinLooks, SkinPreview, sumSkinStats } from "./SkinPreview";
 import { SkinAccessoryVariantPicker } from "./SkinAccessoryVariantPicker";
 import {
   deleteSavedSkin,
-  listSavedSkins,
-  listSkinAccessories,
+  deleteSkinAccessory,
+  deleteSkinAccessoryVariant,
+  deleteUnusedSavedSkinImages,
+  getSavedSkinsImagePaths,
   saveSavedSkin,
   saveSkinAccessory,
   saveSkinAccessoryVariant,
   SkinAccessorySaveError,
   type SavedSkinData,
+  type SavedSkinEntry,
   type SkinAccessoryData,
   type SkinAccessoryLayer,
   type SkinAccessoryLook,
@@ -29,6 +26,8 @@ type SkinCreatorProps = {
   userId: string;
   savedSkins: SavedSkinData[];
   onSavedSkinsChange: (skins: SavedSkinData[]) => void;
+  accessories: SkinAccessoryData[];
+  onAccessoriesChange: Dispatch<SetStateAction<SkinAccessoryData[]>>;
   onBack: () => void;
 };
 
@@ -40,6 +39,9 @@ type AccessoryForm = {
   armorPenalty: string;
   speedBonus: string;
   speedPenalty: string;
+  damage: string;
+  isRanged: boolean;
+  range: string;
   offsetX: number;
   offsetY: number;
   scale: number;
@@ -54,6 +56,9 @@ const emptyAccessoryForm: AccessoryForm = {
   armorPenalty: "0",
   speedBonus: "0",
   speedPenalty: "0",
+  damage: "0",
+  isRanged: false,
+  range: "0",
   offsetX: 0,
   offsetY: 0,
   scale: 1,
@@ -74,6 +79,9 @@ function lookToForm(look: SkinAccessoryLook): AccessoryForm {
     armorPenalty: String(look.armorPenalty),
     speedBonus: String(look.speedBonus),
     speedPenalty: String(look.speedPenalty),
+    damage: String(look.damage),
+    isRanged: look.isRanged,
+    range: String(look.range),
     offsetX: look.offsetX,
     offsetY: look.offsetY,
     scale: look.scale,
@@ -82,17 +90,21 @@ function lookToForm(look: SkinAccessoryLook): AccessoryForm {
 }
 
 // `previous` es lo que se esta editando: si una imagen no ha cambiado se reutiliza el archivo ya subido.
-function formToLook(form: AccessoryForm, previous: SkinAccessoryLook | null): SkinAccessoryLook {
+// Las armas no tienen armadura y el resto de partes no tienen daño: lo que no aplica se guarda a 0.
+function formToLook(form: AccessoryForm, previous: SkinAccessoryLook | null, isWeapon: boolean): SkinAccessoryLook {
   return {
     name: form.name.trim(),
     imageFront: form.imageFront,
     imageFrontPath: previous && form.imageFront === previous.imageFront ? previous.imageFrontPath : null,
     imageBack: form.imageBack,
     imageBackPath: previous && form.imageBack === previous.imageBack ? previous.imageBackPath : null,
-    armorBonus: parseStat(form.armorBonus),
-    armorPenalty: parseStat(form.armorPenalty),
+    armorBonus: isWeapon ? 0 : parseStat(form.armorBonus),
+    armorPenalty: isWeapon ? 0 : parseStat(form.armorPenalty),
     speedBonus: parseStat(form.speedBonus),
     speedPenalty: parseStat(form.speedPenalty),
+    damage: isWeapon ? parseStat(form.damage) : 0,
+    isRanged: isWeapon && form.isRanged,
+    range: isWeapon && form.isRanged ? parseStat(form.range) : 0,
     offsetX: form.offsetX,
     offsetY: form.offsetY,
     scale: form.scale,
@@ -105,7 +117,67 @@ type FormTarget =
   | { kind: "accessory"; accessory: SkinAccessoryData | null }
   | { kind: "variant"; accessory: SkinAccessoryData; variant: SkinAccessoryVariantData | null };
 
-type EquippedAccessory = { accessoryId: string; variantId: string | null };
+// Lo mismo que una entrada de skin: puede ser una copia de un objeto borrado si viene de una skin cargada.
+type EquippedAccessory = SavedSkinEntry;
+
+/**
+ * Al borrar un objeto, las entradas de skin que lo llevan puesto pasan a guardar una copia suya (con un id propio)
+ * para que la skin lo siga mostrando. Si se borra un original con variantes, las entradas de la variante ascendida
+ * pasan a apuntar al original. Devuelve null si no hay cambios.
+ */
+function detachDeletedEntries(
+  entries: SavedSkinEntry[],
+  accessory: SkinAccessoryData,
+  deletedVariantId: string | null,
+): SavedSkinEntry[] | null {
+  const deletedVariant = deletedVariantId ? accessory.variants.find((variant) => variant.id === deletedVariantId) ?? null : null;
+  const promotedId = deletedVariantId ? null : accessory.variants[0]?.id ?? null;
+  const isDeletedEntry = (entry: SavedSkinEntry) => {
+    if (entry.detached || entry.accessoryId !== accessory.id) return false;
+    if (deletedVariantId) return entry.variantId === deletedVariantId;
+    // Original: tambien las entradas cuya variante ya no existia, porque se dibujaban con el original.
+    return !entry.variantId || !accessory.variants.some((variant) => variant.id === entry.variantId);
+  };
+
+  let changed = false;
+  const next = entries.map((entry): SavedSkinEntry => {
+    if (isDeletedEntry(entry)) {
+      changed = true;
+      const look = deletedVariant ?? accessory;
+      return {
+        accessoryId: `detached-${crypto.randomUUID()}`,
+        variantId: null,
+        detached: {
+          name: look.name,
+          imageFront: look.imageFront,
+          imageFrontPath: look.imageFrontPath,
+          imageBack: look.imageBack,
+          imageBackPath: look.imageBackPath,
+          armorBonus: look.armorBonus,
+          armorPenalty: look.armorPenalty,
+          speedBonus: look.speedBonus,
+          speedPenalty: look.speedPenalty,
+          damage: look.damage,
+          isRanged: look.isRanged,
+          range: look.range,
+          offsetX: look.offsetX,
+          offsetY: look.offsetY,
+          scale: look.scale,
+          rotation: look.rotation,
+          accessoryName: accessory.name,
+          variantName: deletedVariant?.name ?? null,
+          bodyPart: accessory.bodyPart,
+        },
+      };
+    }
+    if (promotedId && !entry.detached && entry.accessoryId === accessory.id && entry.variantId === promotedId) {
+      changed = true;
+      return { ...entry, variantId: null };
+    }
+    return entry;
+  });
+  return changed ? next : null;
+}
 
 const SAVE_STAGE_LABELS: Record<SkinAccessorySaveError["stage"], string> = {
   config: "Configuracion de Firebase",
@@ -151,17 +223,10 @@ function describeSaveError(error: unknown, l: (value: string) => string): string
   return [`${l("Detalle")}: ${error instanceof Error ? error.message : String(error)}`];
 }
 
-function formatSkinStats(skin: SavedSkinData, l: (value: string) => string) {
-  const parts: string[] = [];
-  if (skin.totalArmorBonus) parts.push(`+${skin.totalArmorBonus} ${l("armadura")}`);
-  if (skin.totalArmorPenalty) parts.push(`-${skin.totalArmorPenalty} ${l("armadura")}`);
-  if (skin.totalSpeedBonus) parts.push(`+${skin.totalSpeedBonus} ${l("velocidad")}`);
-  if (skin.totalSpeedPenalty) parts.push(`-${skin.totalSpeedPenalty} ${l("velocidad")}`);
-  return parts.join(" · ") || l("Sin modificadores");
-}
-
 function formatAccessoryStats(accessory: SkinAccessoryLook, l: (value: string) => string) {
   const parts: string[] = [];
+  if (accessory.damage) parts.push(`+${accessory.damage} ${l("daño")}`);
+  if (accessory.isRanged && accessory.range) parts.push(`+${accessory.range} ${l("alcance")}`);
   if (accessory.armorBonus) parts.push(`+${accessory.armorBonus} ${l("armadura")}`);
   if (accessory.armorPenalty) parts.push(`-${accessory.armorPenalty} ${l("armadura")}`);
   if (accessory.speedBonus) parts.push(`+${accessory.speedBonus} ${l("velocidad")}`);
@@ -170,13 +235,14 @@ function formatAccessoryStats(accessory: SkinAccessoryLook, l: (value: string) =
 }
 
 // Iconos PNG de game-icons.net (CC BY 3.0). Ver src/Images/skins/icons/CREDITS.md
-const skinIcons = import.meta.glob<string>("./Images/skins/icons/*.png", {
+// part-weapon.svg y part-shield.svg son propios del proyecto.
+const skinIcons = import.meta.glob<string>("./Images/skins/icons/*.{png,svg}", {
   eager: true,
   import: "default",
 });
 
 function skinIcon(name: string) {
-  return skinIcons[`./Images/skins/icons/${name}.png`];
+  return skinIcons[`./Images/skins/icons/${name}.png`] ?? skinIcons[`./Images/skins/icons/${name}.svg`];
 }
 
 // Ordenadas de arriba a abajo segun su posicion en el cuerpo.
@@ -187,11 +253,20 @@ const SKIN_BODY_PARTS: { id: SkinBodyPart; label: string; icon: string }[] = [
   { id: "arms", label: "Brazos", icon: "part-arms" },
   { id: "legs", label: "Piernas", icon: "part-legs" },
   { id: "feet", label: "Pies", icon: "part-feet" },
+  { id: "weapon", label: "Armas", icon: "part-weapon" },
+  { id: "shield", label: "Escudos", icon: "part-shield" },
 ];
 
-export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack }: SkinCreatorProps) {
+export function SkinCreator({
+  l,
+  userId,
+  savedSkins,
+  onSavedSkinsChange,
+  accessories,
+  onAccessoriesChange: setAccessories,
+  onBack,
+}: SkinCreatorProps) {
   const [selectedPart, setSelectedPart] = useState<SkinBodyPart | null>(null);
-  const [accessories, setAccessories] = useState<SkinAccessoryData[]>([]);
   const [isAccessoryModalOpen, setIsAccessoryModalOpen] = useState(false);
   const [isSaveSkinModalOpen, setIsSaveSkinModalOpen] = useState(false);
   const [skinNameDraft, setSkinNameDraft] = useState("");
@@ -201,41 +276,30 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
   const [accessoryForm, setAccessoryForm] = useState<AccessoryForm>(emptyAccessoryForm);
   const [isSavingAccessory, setIsSavingAccessory] = useState(false);
   const [accessoryError, setAccessoryError] = useState<string[] | null>(null);
+  const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
+  const [isDeletingAccessory, setIsDeletingAccessory] = useState(false);
   const [equipped, setEquipped] = useState<EquippedAccessory[]>([]);
   const [formTarget, setFormTarget] = useState<FormTarget>({ kind: "accessory", accessory: null });
   const [isPlacementModalOpen, setIsPlacementModalOpen] = useState(false);
   const [variantPicker, setVariantPicker] = useState<{ accessoryId: string; anchorRect: DOMRect } | null>(null);
   // Lo que se dibuja en el maniqui: el original o la variante elegida de cada accesorio puesto.
-  const equippedLooks = equipped.flatMap(({ accessoryId, variantId }) => {
-    const accessory = accessories.find((current) => current.id === accessoryId);
-    if (!accessory) return [];
-    const variant = variantId ? accessory.variants.find((current) => current.id === variantId) : null;
-    return [{ key: `${accessoryId}-${variantId ?? "original"}`, look: variant ?? accessory }];
-  });
+  const equippedLooks = resolveSkinLooks(equipped, accessories);
   const pickerAccessory = variantPicker
     ? accessories.find((accessory) => accessory.id === variantPicker.accessoryId) ?? null
     : null;
   const isEditing = formTarget.kind === "accessory" ? Boolean(formTarget.accessory) : Boolean(formTarget.variant);
   const selectedPartInfo = SKIN_BODY_PARTS.find((part) => part.id === selectedPart) ?? null;
   const selectedPartAccessories = accessories.filter((accessory) => accessory.bodyPart === selectedPart);
-
-  useEffect(() => {
-    let isCancelled = false;
-    listSkinAccessories(userId)
-      .then((loaded) => {
-        if (!isCancelled) setAccessories(loaded);
-      })
-      .catch((error) => console.error("No se pudieron cargar los accesorios", error));
-    return () => {
-      isCancelled = true;
-    };
-  }, [userId]);
+  const formBodyPart =
+    formTarget.kind === "variant" ? formTarget.accessory.bodyPart : formTarget.accessory?.bodyPart ?? selectedPart;
+  const isWeaponForm = formBodyPart === "weapon";
 
   function openFormModal(target: FormTarget, form: AccessoryForm) {
     setVariantPicker(null);
     setFormTarget(target);
     setAccessoryForm(form);
     setAccessoryError(null);
+    setIsConfirmingDelete(false);
     setIsAccessoryModalOpen(true);
   }
 
@@ -251,7 +315,14 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
     // Se parte de la posicion, tamaño y rotacion del original, que suele ser donde tambien va la variante.
     openFormModal(
       { kind: "variant", accessory, variant: null },
-      { ...emptyAccessoryForm, offsetX: accessory.offsetX, offsetY: accessory.offsetY, scale: accessory.scale, rotation: accessory.rotation },
+      {
+        ...emptyAccessoryForm,
+        isRanged: accessory.isRanged,
+        offsetX: accessory.offsetX,
+        offsetY: accessory.offsetY,
+        scale: accessory.scale,
+        rotation: accessory.rotation,
+      },
     );
   }
 
@@ -266,7 +337,7 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
   }
 
   function closeAccessoryModal() {
-    if (isSavingAccessory) return;
+    if (isSavingAccessory || isDeletingAccessory) return;
     setIsPlacementModalOpen(false);
     setIsAccessoryModalOpen(false);
   }
@@ -300,9 +371,9 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
   function selectAccessoryVariant(accessoryId: string, variantId: string | null) {
     setEquipped((previous) => {
       const current = previous.find((item) => item.accessoryId === accessoryId);
-      if (!current) return [...previous, { accessoryId, variantId }];
+      if (!current) return [...previous, { accessoryId, variantId, detached: null }];
       if (current.variantId === variantId) return previous.filter((item) => item.accessoryId !== accessoryId);
-      return previous.map((item) => (item.accessoryId === accessoryId ? { accessoryId, variantId } : item));
+      return previous.map((item) => (item.accessoryId === accessoryId ? { accessoryId, variantId, detached: null } : item));
     });
   }
 
@@ -317,21 +388,7 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
   }
 
   function computeSkinStats() {
-    let totalArmorBonus = 0;
-    let totalArmorPenalty = 0;
-    let totalSpeedBonus = 0;
-    let totalSpeedPenalty = 0;
-    for (const { accessoryId, variantId } of equipped) {
-      const accessory = accessories.find((a) => a.id === accessoryId);
-      if (!accessory) continue;
-      const variant = variantId ? accessory.variants.find((v) => v.id === variantId) : null;
-      const look = variant ?? accessory;
-      totalArmorBonus += look.armorBonus;
-      totalArmorPenalty += look.armorPenalty;
-      totalSpeedBonus += look.speedBonus;
-      totalSpeedPenalty += look.speedPenalty;
-    }
-    return { totalArmorBonus, totalArmorPenalty, totalSpeedBonus, totalSpeedPenalty };
+    return sumSkinStats(equippedLooks);
   }
 
   function openSaveSkinModal(existingSkinId?: string) {
@@ -359,15 +416,16 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
       const saved = await saveSavedSkin(userId, {
         id: editingSkinId ?? "",
         name,
-        entries: equipped.map(({ accessoryId, variantId }) => ({ accessoryId, variantId })),
+        entries: equipped,
         ...stats,
       });
-      onSavedSkinsChange(
-        editingSkinId
-          ? savedSkins.map((s) => (s.id === saved.id ? saved : s))
-          : [...savedSkins, saved],
-      );
+      const nextSavedSkins = editingSkinId
+        ? savedSkins.map((s) => (s.id === saved.id ? saved : s))
+        : [...savedSkins, saved];
+      onSavedSkinsChange(nextSavedSkins);
       setIsSaveSkinModalOpen(false);
+      const previousSkin = editingSkinId ? savedSkins.find((s) => s.id === editingSkinId) : null;
+      if (previousSkin) void deleteUnusedSavedSkinImages(previousSkin, nextSavedSkins);
     } catch (error) {
       console.error("No se pudo guardar la skin", error);
       setSkinSaveError(`${l("No se pudo guardar la skin.")}: ${error instanceof Error ? error.message : String(error)}`);
@@ -377,15 +435,71 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
   }
 
   function loadSkin(skin: SavedSkinData) {
-    setEquipped(skin.entries.map(({ accessoryId, variantId }) => ({ accessoryId, variantId })));
+    setEquipped(skin.entries);
   }
 
-  async function handleDeleteSkin(skinId: string) {
+  async function handleDeleteSkin(skin: SavedSkinData) {
+    const otherSkins = savedSkins.filter((s) => s.id !== skin.id);
     try {
-      await deleteSavedSkin(userId, skinId);
-      onSavedSkinsChange(savedSkins.filter((s) => s.id !== skinId));
+      await deleteSavedSkin(userId, skin, otherSkins);
+      onSavedSkinsChange(otherSkins);
     } catch (error) {
       console.error("No se pudo eliminar la skin", error);
+    }
+  }
+
+  // Borra lo que se esta editando. Si es el original y tiene variantes, la mas antigua pasa a ser el original.
+  async function deleteEditedItem() {
+    if (isDeletingAccessory || isSavingAccessory) return;
+    const accessoryId = formTarget.accessory?.id;
+    const accessory = accessories.find((current) => current.id === accessoryId) ?? formTarget.accessory;
+    if (!accessory) return;
+    const deletedVariantId = formTarget.kind === "variant" ? formTarget.variant?.id : null;
+    if (formTarget.kind === "variant" && !deletedVariantId) return;
+
+    setIsDeletingAccessory(true);
+    setAccessoryError(null);
+    try {
+      // Primero las skins guardadas que lo llevan puesto se quedan con una copia; si esto falla no se borra nada.
+      const skinsToUpdate = savedSkins.flatMap((skin) => {
+        const entries = detachDeletedEntries(skin.entries, accessory, deletedVariantId ?? null);
+        return entries ? [{ ...skin, entries }] : [];
+      });
+      const updatedSkins = await Promise.all(skinsToUpdate.map((skin) => saveSavedSkin(userId, skin)));
+      const nextSavedSkins = savedSkins.map((skin) => updatedSkins.find((updatedSkin) => updatedSkin.id === skin.id) ?? skin);
+      if (updatedSkins.length > 0) onSavedSkinsChange(nextSavedSkins);
+      const protectedPaths = getSavedSkinsImagePaths(nextSavedSkins);
+
+      const updated = deletedVariantId
+        ? await deleteSkinAccessoryVariant(userId, accessory, deletedVariantId, protectedPaths)
+        : await deleteSkinAccessory(userId, accessory, protectedPaths);
+      setAccessories((previous) =>
+        updated
+          ? previous.map((current) => (current.id === updated.id ? updated : current))
+          : previous.filter((current) => current.id !== accessory.id),
+      );
+      // En el maniqui lo borrado se quita; si queda el accesorio (con otro original), se muestra el original.
+      setEquipped((previous) =>
+        previous.flatMap((item) => {
+          if (item.detached || item.accessoryId !== accessory.id) return [item];
+          if (!updated) return [];
+          if (deletedVariantId && item.variantId !== deletedVariantId) return [item];
+          if (!deletedVariantId && !item.variantId) return [];
+          const variantStillExists = item.variantId && updated.variants.some((variant) => variant.id === item.variantId);
+          return [{ ...item, variantId: variantStillExists ? item.variantId : null }];
+        }),
+      );
+      setIsPlacementModalOpen(false);
+      setIsAccessoryModalOpen(false);
+    } catch (error) {
+      console.error("No se pudo eliminar", error);
+      setAccessoryError([
+        l(formTarget.kind === "variant" ? "No se pudo eliminar la variante." : "No se pudo eliminar el accesorio."),
+        `${l("Detalle")}: ${error instanceof Error ? error.message : String(error)}`,
+      ]);
+    } finally {
+      setIsDeletingAccessory(false);
+      setIsConfirmingDelete(false);
     }
   }
 
@@ -408,7 +522,7 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
         // Se usa la version mas reciente del accesorio por si sus variantes han cambiado mientras el modal estaba abierto.
         const accessory = accessories.find((current) => current.id === formTarget.accessory.id) ?? formTarget.accessory;
         saved = await saveSkinAccessoryVariant(userId, accessory, {
-          ...formToLook(accessoryForm, formTarget.variant),
+          ...formToLook(accessoryForm, formTarget.variant, isWeaponForm),
           id: formTarget.variant?.id ?? "",
         });
       } else {
@@ -416,7 +530,7 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
         saved = await saveSkinAccessory(
           userId,
           {
-            ...formToLook(accessoryForm, previous),
+            ...formToLook(accessoryForm, previous, isWeaponForm),
             id: previous?.id ?? "",
             bodyPart: previous?.bodyPart ?? selectedPart,
             variants: previous?.variants ?? [],
@@ -481,15 +595,18 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
               {savedSkins.map((skin) => (
                 <div className="skinSavedItem" key={skin.id}>
                   <button className="skinSavedItemMain" onClick={() => loadSkin(skin)}>
-                    <strong>{skin.name}</strong>
-                    <small>{formatSkinStats(skin, l)}</small>
-                    <small>{skin.entries.length} {l(skin.entries.length === 1 ? "accesorio" : "accesorios")}</small>
+                    <SkinPreview className="skinSavedItemPreview" looks={resolveSkinLooks(skin.entries, accessories)} />
+                    <span className="skinSavedItemText">
+                      <strong>{skin.name}</strong>
+                      <small>{formatSkinStats(getLiveSkinStats(skin, accessories), l)}</small>
+                      <small>{skin.entries.length} {l(skin.entries.length === 1 ? "accesorio" : "accesorios")}</small>
+                    </span>
                   </button>
                   <div className="skinSavedItemActions">
                     <button onClick={() => openSaveSkinModal(skin.id)} title={l("Sobrescribir")}>
                       {l("Sobrescribir")}
                     </button>
-                    <button onClick={() => void handleDeleteSkin(skin.id)} title={l("Eliminar")}>
+                    <button onClick={() => void handleDeleteSkin(skin)} title={l("Eliminar")}>
                       {l("Eliminar")}
                     </button>
                   </div>
@@ -501,51 +618,19 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
       </aside>
 
       <section className="skinCreatorStage">
-        {/* Capas de abajo a arriba: fondo, accesorios traseros, maniqui sin fondo, accesorios delanteros */}
-        <div className="skinCreatorLayers">
-          <img className="skinCreatorLayer" src={mannequinBackgroundImage} alt={l("Maniqui base")} draggable={false} />
-          {equippedLooks.map(
-            ({ key, look }) =>
-              look.imageBack && (
-                <img
-                  key={`back-${key}`}
-                  className="skinCreatorLayer"
-                  style={getAccessoryTransformStyle(look)}
-                  src={look.imageBack}
-                  alt=""
-                  draggable={false}
-                />
-              ),
-          )}
-          <img className="skinCreatorLayer" src={mannequinCutoutImage} alt="" draggable={false} />
-          {equippedLooks.map(
-            ({ key, look }) =>
-              look.imageFront && (
-                <img
-                  key={`front-${key}`}
-                  className="skinCreatorLayer"
-                  style={getAccessoryTransformStyle(look)}
-                  src={look.imageFront}
-                  alt=""
-                  draggable={false}
-                />
-              ),
-          )}
-        </div>
-        {equipped.length >= 2 && (
+        <SkinPreview looks={equippedLooks} alt={l("Maniqui base")} />
+        {(equipped.length >= 2 || equipped.some((item) => item.detached)) && (
           <div className="skinLayerOrder">
             <small className="skinLayerOrderLabel">{l("Orden de capas")}</small>
             <div className="skinLayerOrderList">
-              {[...equipped].reverse().map(({ accessoryId, variantId }) => {
-                const accessory = accessories.find((a) => a.id === accessoryId);
-                if (!accessory) return null;
-                const variant = variantId ? accessory.variants.find((v) => v.id === variantId) : null;
-                const look = variant ?? accessory;
-                const realIndex = equipped.findIndex((e) => e.accessoryId === accessoryId);
+              {[...equipped].reverse().map((item) => {
+                const resolved = resolveSkinLooks([item], accessories)[0];
+                if (!resolved) return null;
+                const realIndex = equipped.indexOf(item);
                 const isFirst = realIndex === equipped.length - 1;
                 const isLast = realIndex === 0;
                 return (
-                  <div className="skinLayerOrderItem" key={accessoryId}>
+                  <div className={`skinLayerOrderItem${resolved.isDetached ? " detached" : ""}`} key={item.accessoryId}>
                     <button
                       className="skinLayerOrderArrow"
                       disabled={isFirst}
@@ -553,9 +638,24 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
                     >
                       &lsaquo;
                     </button>
-                    <div className="skinLayerOrderContent">
-                      <AccessoryThumb className="skinLayerOrderThumb" imageFront={look.imageFront} imageBack={look.imageBack} />
-                      <small>{accessory.name}</small>
+                    <div
+                      className="skinLayerOrderContent"
+                      title={resolved.isDetached ? l("Objeto eliminado: solo existe en esta skin") : undefined}
+                    >
+                      <AccessoryThumb
+                        className="skinLayerOrderThumb"
+                        imageFront={resolved.look.imageFront}
+                        imageBack={resolved.look.imageBack}
+                      />
+                      <small>{resolved.name}</small>
+                      {resolved.isDetached && (
+                        <button
+                          className="skinLayerOrderRemove"
+                          onClick={() => setEquipped((previous) => previous.filter((current) => current !== item))}
+                        >
+                          {l("Quitar")}
+                        </button>
+                      )}
                     </div>
                     <button
                       className="skinLayerOrderArrow"
@@ -607,6 +707,11 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
                       />
                       <div className="skinAccessoryInfo">
                         <strong>{accessory.name}</strong>
+                        {accessory.bodyPart === "weapon" && (
+                          <small className={`skinWeaponType${accessory.isRanged ? " ranged" : ""}`}>
+                            {accessory.isRanged ? l("A distancia") : l("Cuerpo a cuerpo")}
+                          </small>
+                        )}
                         <small>
                           {equippedItem
                             ? `${l("Puesto")}: ${equippedVariant?.name ?? l("Original")}`
@@ -718,24 +823,59 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
               </p>
             )}
             <div className="skinAccessoryStats">
-              <label>
-                {l("Armadura que da")}
-                <input
-                  min={0}
-                  type="number"
-                  value={accessoryForm.armorBonus}
-                  onChange={(event) => setAccessoryForm((previous) => ({ ...previous, armorBonus: event.target.value }))}
-                />
-              </label>
-              <label>
-                {l("Armadura que quita")}
-                <input
-                  min={0}
-                  type="number"
-                  value={accessoryForm.armorPenalty}
-                  onChange={(event) => setAccessoryForm((previous) => ({ ...previous, armorPenalty: event.target.value }))}
-                />
-              </label>
+              {isWeaponForm ? (
+                <>
+                  <label className="skinAccessoryStatsFull">
+                    {l("Daño que suma")}
+                    <input
+                      min={0}
+                      type="number"
+                      value={accessoryForm.damage}
+                      onChange={(event) => setAccessoryForm((previous) => ({ ...previous, damage: event.target.value }))}
+                    />
+                  </label>
+                  <label className="skinAccessoryStatsFull skinWeaponRangedToggle">
+                    <input
+                      type="checkbox"
+                      checked={accessoryForm.isRanged}
+                      onChange={(event) => setAccessoryForm((previous) => ({ ...previous, isRanged: event.target.checked }))}
+                    />
+                    {l("Arma a distancia (tiene alcance)")}
+                  </label>
+                  {accessoryForm.isRanged && (
+                    <label className="skinAccessoryStatsFull">
+                      {l("Alcance que suma")}
+                      <input
+                        min={0}
+                        type="number"
+                        value={accessoryForm.range}
+                        onChange={(event) => setAccessoryForm((previous) => ({ ...previous, range: event.target.value }))}
+                      />
+                    </label>
+                  )}
+                </>
+              ) : (
+                <>
+                  <label>
+                    {l("Armadura que da")}
+                    <input
+                      min={0}
+                      type="number"
+                      value={accessoryForm.armorBonus}
+                      onChange={(event) => setAccessoryForm((previous) => ({ ...previous, armorBonus: event.target.value }))}
+                    />
+                  </label>
+                  <label>
+                    {l("Armadura que quita")}
+                    <input
+                      min={0}
+                      type="number"
+                      value={accessoryForm.armorPenalty}
+                      onChange={(event) => setAccessoryForm((previous) => ({ ...previous, armorPenalty: event.target.value }))}
+                    />
+                  </label>
+                </>
+              )}
               <label>
                 {l("Velocidad que da")}
                 <input
@@ -762,7 +902,44 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
                 ))}
               </div>
             )}
-            <button className="primary" disabled={isSavingAccessory} onClick={() => void submitAccessory()}>
+            {isEditing && (
+              <div className="skinAccessoryDelete">
+                {isConfirmingDelete ? (
+                  <>
+                    <p>
+                      {formTarget.kind === "variant"
+                        ? l("¿Eliminar esta variante?")
+                        : formTarget.accessory && formTarget.accessory.variants.length > 0
+                          ? `${l("¿Eliminar el original? Pasara a ser el original la variante")} "${formTarget.accessory.variants[0].name}".`
+                          : l("¿Eliminar este accesorio?")}
+                    </p>
+                    <div className="skinAccessoryDeleteActions">
+                      <button type="button" disabled={isDeletingAccessory} onClick={() => setIsConfirmingDelete(false)}>
+                        {l("Cancelar")}
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        disabled={isDeletingAccessory}
+                        onClick={() => void deleteEditedItem()}
+                      >
+                        {isDeletingAccessory ? l("Eliminando...") : l("Eliminar")}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="danger"
+                    disabled={isSavingAccessory}
+                    onClick={() => setIsConfirmingDelete(true)}
+                  >
+                    {formTarget.kind === "variant" ? l("Eliminar variante") : l("Eliminar accesorio")}
+                  </button>
+                )}
+              </div>
+            )}
+            <button className="primary" disabled={isSavingAccessory || isDeletingAccessory} onClick={() => void submitAccessory()}>
               {isSavingAccessory ? l("Guardando...")
                 : isEditing
                   ? l("Guardar cambios")
@@ -821,7 +998,7 @@ export function SkinCreator({ l, userId, savedSkins, onSavedSkinsChange, onBack 
               />
             </label>
             <p className="skinSaveModalInfo">
-              {equipped.length} {l(equipped.length === 1 ? "accesorio" : "accesorios")} · {formatSkinStats({ totalArmorBonus: 0, totalArmorPenalty: 0, totalSpeedBonus: 0, totalSpeedPenalty: 0, ...computeSkinStats(), id: "", name: "", entries: [] }, l)}
+              {equipped.length} {l(equipped.length === 1 ? "accesorio" : "accesorios")} · {formatSkinStats(computeSkinStats(), l)}
             </p>
             {skinSaveError && <p className="skinAccessoryError">{skinSaveError}</p>}
             <button className="primary" disabled={isSavingSkin} onClick={() => void submitSaveSkin()}>

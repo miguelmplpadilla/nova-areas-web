@@ -213,7 +213,8 @@ export async function deleteUserBattle(userId: string, battleId: string) {
   }
 }
 
-export type SkinBodyPart = "head" | "neck" | "torso" | "arms" | "legs" | "feet";
+// "weapon" es la unica categoria con daño y la unica sin armadura.
+export type SkinBodyPart = "head" | "neck" | "torso" | "arms" | "legs" | "feet" | "weapon" | "shield";
 
 export type SkinAccessoryLayer = "front" | "back";
 
@@ -229,6 +230,11 @@ export type SkinAccessoryLook = {
   armorPenalty: number;
   speedBonus: number;
   speedPenalty: number;
+  // Solo lo usan las armas. El daño y el alcance solo suman.
+  damage: number;
+  // true = arma a distancia (con alcance); false = cuerpo a cuerpo.
+  isRanged: boolean;
+  range: number;
   // Posicion (en % del tamaño del maniqui), escala y rotacion que se aplican a las dos imagenes a la vez.
   offsetX: number;
   offsetY: number;
@@ -244,10 +250,20 @@ export type SkinAccessoryData = SkinAccessoryLook & {
   variants: SkinAccessoryVariantData[];
 };
 
+// Copia de un accesorio/variante que se ha borrado pero que una skin guardada sigue llevando puesto.
+// Sus imagenes no se borran de Storage mientras alguna skin la use.
+export type DetachedSkinLook = SkinAccessoryLook & {
+  accessoryName: string;
+  variantName: string | null;
+  bodyPart: SkinBodyPart;
+};
+
 // Skin guardada: una combinacion de accesorios equipados con sus variantes y orden de capas.
+// Si `detached` no es null, el objeto ya no existe y se dibuja con esa copia (accessoryId es entonces un id propio).
 export type SavedSkinEntry = {
   accessoryId: string;
   variantId: string | null;
+  detached: DetachedSkinLook | null;
 };
 
 export type SavedSkinData = {
@@ -258,6 +274,8 @@ export type SavedSkinData = {
   totalArmorPenalty: number;
   totalSpeedBonus: number;
   totalSpeedPenalty: number;
+  totalDamage: number;
+  totalRange: number;
 };
 
 export const SKIN_ACCESSORY_MIN_SCALE = 0.1;
@@ -364,10 +382,14 @@ async function uploadLookImages(look: SkinAccessoryLook, basePath: string) {
 }
 
 // Borra de Storage las imagenes que tenia `previous` y ya no se usan. Si falla solo queda un archivo huerfano.
-async function deleteUnusedLookImages(previous: SkinAccessoryLook | null, current: (string | null)[]) {
+async function deleteUnusedLookImages(
+  previous: SkinAccessoryLook | null,
+  current: (string | null)[],
+  protectedPaths: Set<string> = new Set(),
+) {
   if (!previous || !cloudStorage) return;
   const storage = cloudStorage;
-  const stillUsed = new Set(current);
+  const stillUsed = new Set<string | null>([...current, ...protectedPaths]);
   const unusedPaths = [previous.imageFrontPath, previous.imageBackPath].filter(
     (path): path is string => Boolean(path) && !stillUsed.has(path),
   );
@@ -383,6 +405,9 @@ function getStoredLookFields(look: SkinAccessoryLook) {
     armorPenalty: look.armorPenalty,
     speedBonus: look.speedBonus,
     speedPenalty: look.speedPenalty,
+    damage: look.damage,
+    isRanged: look.isRanged,
+    range: look.range,
     offsetX: look.offsetX,
     offsetY: look.offsetY,
     scale: look.scale,
@@ -469,10 +494,82 @@ export async function saveSkinAccessoryVariant(
   return { ...accessory, variants };
 }
 
+/**
+ * Elimina el original de un accesorio. Si tiene variantes, la mas antigua pasa a ser el original
+ * (conserva el id del accesorio, asi que las skins que lo usaban siguen funcionando) y se devuelve el accesorio actualizado.
+ * Si no tiene variantes se borra el documento entero y se devuelve null.
+ */
+export async function deleteSkinAccessory(
+  userId: string,
+  accessory: SkinAccessoryData,
+  protectedPaths: Set<string> = new Set(),
+): Promise<SkinAccessoryData | null> {
+  if (!db) throw new Error("Firestore no esta configurado.");
+
+  const accessoryDoc = doc(getUserSkinAccessoriesCollection(userId), accessory.id);
+  const [promoted, ...remainingVariants] = accessory.variants;
+
+  if (!promoted) {
+    await deleteDoc(accessoryDoc);
+    await deleteUnusedLookImages(accessory, [], protectedPaths);
+    return null;
+  }
+
+  const { id: _promotedId, ...promotedLook } = promoted;
+  const updated: SkinAccessoryData = { ...accessory, ...promotedLook, variants: remainingVariants };
+
+  await setDoc(
+    accessoryDoc,
+    {
+      ...getStoredLookFields(updated),
+      imagePath: null,
+      variants: remainingVariants.map((current) => ({ id: current.id, ...getStoredLookFields(current) })),
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true },
+  );
+
+  // Las imagenes de la variante ascendida siguen en su ruta de variante; solo sobran las del original borrado.
+  await deleteUnusedLookImages(accessory, [updated.imageFrontPath, updated.imageBackPath], protectedPaths);
+  return updated;
+}
+
+/** Elimina una variante y devuelve el accesorio con la lista de variantes actualizada. */
+export async function deleteSkinAccessoryVariant(
+  userId: string,
+  accessory: SkinAccessoryData,
+  variantId: string,
+  protectedPaths: Set<string> = new Set(),
+): Promise<SkinAccessoryData> {
+  if (!db) throw new Error("Firestore no esta configurado.");
+
+  const removed = accessory.variants.find((current) => current.id === variantId) ?? null;
+  const variants = accessory.variants.filter((current) => current.id !== variantId);
+
+  await setDoc(
+    doc(getUserSkinAccessoriesCollection(userId), accessory.id),
+    {
+      variants: variants.map((current) => ({ id: current.id, ...getStoredLookFields(current) })),
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true },
+  );
+
+  await deleteUnusedLookImages(removed, [], protectedPaths);
+  return { ...accessory, variants };
+}
+
 // --- Skins guardadas ---
 
 function getUserSavedSkinsCollection(userId: string) {
   return collection(db!, "users", userId, "savedSkins");
+}
+
+async function resolveSavedSkinImages(skin: SavedSkinData): Promise<SavedSkinData> {
+  const entries = await Promise.all(
+    skin.entries.map(async (entry) => (entry.detached ? { ...entry, detached: await resolveLookImages(entry.detached) } : entry)),
+  );
+  return { ...skin, entries };
 }
 
 export async function listSavedSkins(userId: string): Promise<SavedSkinData[]> {
@@ -481,7 +578,21 @@ export async function listSavedSkins(userId: string): Promise<SavedSkinData[]> {
   const skinsQuery = query(getUserSavedSkinsCollection(userId), orderBy("createdAt", "asc"));
   const snapshot = await getDocs(skinsQuery);
 
-  return snapshot.docs.map((skinDoc) => normalizeSavedSkin({ ...skinDoc.data(), id: skinDoc.id }));
+  return Promise.all(
+    snapshot.docs.map((skinDoc) => resolveSavedSkinImages(normalizeSavedSkin({ ...skinDoc.data(), id: skinDoc.id }))),
+  );
+}
+
+// Rutas de Storage de las copias que guardan las skins: no se pueden borrar mientras alguna skin las use.
+export function getSavedSkinsImagePaths(skins: SavedSkinData[]): Set<string> {
+  const paths = new Set<string>();
+  for (const skin of skins) {
+    for (const entry of skin.entries) {
+      if (entry.detached?.imageFrontPath) paths.add(entry.detached.imageFrontPath);
+      if (entry.detached?.imageBackPath) paths.add(entry.detached.imageBackPath);
+    }
+  }
+  return paths;
 }
 
 export async function saveSavedSkin(userId: string, skin: SavedSkinData): Promise<SavedSkinData> {
@@ -498,23 +609,52 @@ export async function saveSavedSkin(userId: string, skin: SavedSkinData): Promis
       entries: normalized.entries.map((entry) => ({
         accessoryId: entry.accessoryId,
         variantId: entry.variantId,
+        // Solo las rutas de Storage, nunca las URLs.
+        detached: entry.detached
+          ? {
+              ...getStoredLookFields(entry.detached),
+              accessoryName: entry.detached.accessoryName,
+              variantName: entry.detached.variantName,
+              bodyPart: entry.detached.bodyPart,
+            }
+          : null,
       })),
       totalArmorBonus: normalized.totalArmorBonus,
       totalArmorPenalty: normalized.totalArmorPenalty,
       totalSpeedBonus: normalized.totalSpeedBonus,
       totalSpeedPenalty: normalized.totalSpeedPenalty,
+      totalDamage: normalized.totalDamage,
+      totalRange: normalized.totalRange,
       ...(isNew ? { createdAt: serverTimestamp() } : { updatedAt: serverTimestamp() }),
     },
     { merge: true },
   );
 
-  return normalized;
+  // Se devuelven las URLs ya resueltas que traia la skin (normalize no las pierde, pero las nuevas copias pueden no tenerlas).
+  return resolveSavedSkinImages(normalized);
 }
 
-export async function deleteSavedSkin(userId: string, skinId: string): Promise<void> {
+/**
+ * Borra una skin. Las imagenes de sus objetos borrados (copias) que no use ninguna otra skin se borran de Storage;
+ * `otherSkins` son el resto de skins guardadas.
+ */
+export async function deleteSavedSkin(userId: string, skin: SavedSkinData, otherSkins: SavedSkinData[]): Promise<void> {
   if (!db) throw new Error("Firestore no esta configurado.");
 
-  await deleteDoc(doc(getUserSavedSkinsCollection(userId), skinId));
+  await deleteDoc(doc(getUserSavedSkinsCollection(userId), skin.id));
+  await deleteUnusedSavedSkinImages(skin, otherSkins);
+}
+
+/**
+ * Borra de Storage las imagenes de las copias de `previousSkin` que ya no usa ninguna de `currentSkins`
+ * (por ejemplo, al sobrescribir una skin quitando un objeto borrado). Esas imagenes no las usa ningun accesorio.
+ */
+export async function deleteUnusedSavedSkinImages(previousSkin: SavedSkinData, currentSkins: SavedSkinData[]) {
+  if (!cloudStorage) return;
+  const storage = cloudStorage;
+  const stillUsed = getSavedSkinsImagePaths(currentSkins);
+  const unused = [...getSavedSkinsImagePaths([previousSkin])].filter((path) => !stillUsed.has(path));
+  await Promise.all(unused.map((path) => deleteObject(ref(storage, path)).catch(() => undefined)));
 }
 
 function normalizeSavedSkin(value: unknown): SavedSkinData {
@@ -530,6 +670,7 @@ function normalizeSavedSkin(value: unknown): SavedSkinData {
             return {
               accessoryId: typeof e.accessoryId === "string" ? e.accessoryId : "",
               variantId: typeof e.variantId === "string" ? e.variantId : null,
+              detached: normalizeDetachedSkinLook(e.detached),
             };
           })
           .filter((entry) => entry.accessoryId)
@@ -538,6 +679,21 @@ function normalizeSavedSkin(value: unknown): SavedSkinData {
     totalArmorPenalty: getFiniteNumber(skin.totalArmorPenalty, 0),
     totalSpeedBonus: getFiniteNumber(skin.totalSpeedBonus, 0),
     totalSpeedPenalty: getFiniteNumber(skin.totalSpeedPenalty, 0),
+    totalDamage: getFiniteNumber(skin.totalDamage, 0),
+    totalRange: getFiniteNumber(skin.totalRange, 0),
+  };
+}
+
+function normalizeDetachedSkinLook(value: unknown): DetachedSkinLook | null {
+  if (typeof value !== "object" || !value) return null;
+  const detached = value as Partial<DetachedSkinLook>;
+  const bodyParts: SkinBodyPart[] = ["head", "neck", "torso", "arms", "legs", "feet", "weapon", "shield"];
+
+  return {
+    ...normalizeSkinAccessoryLook(detached),
+    accessoryName: typeof detached.accessoryName === "string" ? detached.accessoryName : "",
+    variantName: typeof detached.variantName === "string" && detached.variantName ? detached.variantName : null,
+    bodyPart: bodyParts.includes(detached.bodyPart as SkinBodyPart) ? (detached.bodyPart as SkinBodyPart) : "head",
   };
 }
 
@@ -557,6 +713,9 @@ function normalizeSkinAccessoryLook(value: unknown): SkinAccessoryLook {
     armorPenalty: Math.max(0, getFiniteNumber(look.armorPenalty, 0)),
     speedBonus: Math.max(0, getFiniteNumber(look.speedBonus, 0)),
     speedPenalty: Math.max(0, getFiniteNumber(look.speedPenalty, 0)),
+    damage: Math.max(0, getFiniteNumber(look.damage, 0)),
+    isRanged: Boolean(look.isRanged),
+    range: look.isRanged ? Math.max(0, getFiniteNumber(look.range, 0)) : 0,
     offsetX: clampNumber(getFiniteNumber(look.offsetX, 0), -100, 100),
     offsetY: clampNumber(getFiniteNumber(look.offsetY, 0), -100, 100),
     scale: clampNumber(getFiniteNumber(look.scale, 1), SKIN_ACCESSORY_MIN_SCALE, SKIN_ACCESSORY_MAX_SCALE),
@@ -571,7 +730,7 @@ function normalizeSkinAccessoryVariant(value: unknown): SkinAccessoryVariantData
 
 function normalizeSkinAccessory(value: unknown): SkinAccessoryData {
   const accessory = typeof value === "object" && value ? (value as Partial<SkinAccessoryData>) : {};
-  const bodyParts: SkinBodyPart[] = ["head", "neck", "torso", "arms", "legs", "feet"];
+  const bodyParts: SkinBodyPart[] = ["head", "neck", "torso", "arms", "legs", "feet", "weapon", "shield"];
 
   return {
     ...normalizeSkinAccessoryLook(accessory),
@@ -787,7 +946,21 @@ function normalizeToken(token: Partial<TokenData>): TokenData {
     nationId: typeof token.nationId === "string" ? token.nationId : null,
     nationEraId: typeof token.nationEraId === "string" ? token.nationEraId : null,
     skinId: typeof token.skinId === "string" ? token.skinId : null,
+    speed: Math.max(0, getFiniteNumber(token.speed, 0)),
+    skinModifiers: normalizeTokenSkinModifiers(token.skinModifiers),
     isEditedInUnit: Boolean(token.isEditedInUnit),
+  };
+}
+
+function normalizeTokenSkinModifiers(value: unknown): TokenData["skinModifiers"] {
+  if (typeof value !== "object" || !value) return null;
+  const modifiers = value as Partial<NonNullable<TokenData["skinModifiers"]>>;
+  return {
+    baseArmor: getFiniteNumber(modifiers.baseArmor, 0),
+    currentArmor: getFiniteNumber(modifiers.currentArmor, 0),
+    damage: getFiniteNumber(modifiers.damage, 0),
+    aim: getFiniteNumber(modifiers.aim, 0),
+    speed: getFiniteNumber(modifiers.speed, 0),
   };
 }
 

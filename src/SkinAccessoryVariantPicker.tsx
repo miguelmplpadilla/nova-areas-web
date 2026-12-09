@@ -22,6 +22,8 @@ const ANCHOR_GAP = 8;
 function formatChanges(look: SkinAccessoryLook, l: (value: string) => string) {
   const added: string[] = [];
   const removed: string[] = [];
+  if (look.damage) added.push(`+${look.damage} ${l("daño")}`);
+  if (look.isRanged && look.range) added.push(`+${look.range} ${l("alcance")}`);
   if (look.armorBonus) added.push(`+${look.armorBonus} ${l("armadura")}`);
   if (look.speedBonus) added.push(`+${look.speedBonus} ${l("velocidad")}`);
   if (look.armorPenalty) removed.push(`-${look.armorPenalty} ${l("armadura")}`);

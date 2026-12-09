@@ -23,9 +23,14 @@ import {
   tokenToForm,
   rollDice,
   getTokenDamageValue,
+  getTokenDiceBonus,
+  formatTokenDamage,
+  formatWithSkin,
+  applySkinToBaseStats,
 } from "./gameLogic";
 import {
   listSavedSkins,
+  listSkinAccessories,
   loadNations,
   loadSavedUnits,
   loadTeamNations,
@@ -44,6 +49,7 @@ import {
   type BattleData,
   type BattleSummary,
   type SavedSkinData,
+  type SkinAccessoryData,
   type UserLibraryData,
 } from "./storage";
 import { auth } from "./firebase";
@@ -65,6 +71,7 @@ import type {
 } from "./types";
 import defaultBackgroundImage from "./Images/DefaultBackgorund.jpg";
 import { SkinCreator } from "./SkinCreator";
+import { formatSkinStats, getLiveSkinStats, resolveSkinLooks, SkinPreview } from "./SkinPreview";
 
 const emptyTokenForm: TokenFormData = {
   nameToken: "",
@@ -77,6 +84,7 @@ const emptyTokenForm: TokenFormData = {
   useDice: "false",
   diceCount: "",
   diceFaces: "",
+  speed: "",
   aim: "",
   accuracy: "100",
   typeToken: "ARQUERO",
@@ -109,6 +117,7 @@ function randomTokenForm(): TokenFormData {
     useDice: useDice ? "true" : "false",
     diceCount: useDice ? String(rand(1, 4)) : "",
     diceFaces: useDice ? String(pick([4, 6, 8, 10, 12, 20])) : "",
+    speed: String(rand(1, 10)),
     aim: String(rand(1, 80)),
     accuracy: String(rand(30, 100)),
     typeToken: pick(tokenTypes),
@@ -374,6 +383,8 @@ export default function App({ user }: AppProps) {
   const [gridHeightDraft, setGridHeightDraft] = useState(String(grid.height));
   const [pendingGridSize, setPendingGridSize] = useState<PendingGridSize | null>(null);
   const [savedSkins, setSavedSkins] = useState<SavedSkinData[]>([]);
+  const [skinAccessories, setSkinAccessories] = useState<SkinAccessoryData[]>([]);
+  const [areSkinsLoaded, setAreSkinsLoaded] = useState(false);
   const [status, setStatus] = useState("Listo");
   const [isUserLibraryReady, setIsUserLibraryReady] = useState(false);
 
@@ -605,11 +616,48 @@ export default function App({ user }: AppProps) {
   useEffect(() => saveTeamNations(teamNations, user.uid), [teamNations, user.uid]);
   useEffect(() => {
     let isCancelled = false;
-    listSavedSkins(user.uid)
-      .then((loaded) => { if (!isCancelled) setSavedSkins(loaded); })
-      .catch((error) => console.error("No se pudieron cargar las skins guardadas", error));
+    setAreSkinsLoaded(false);
+    Promise.all([listSavedSkins(user.uid), listSkinAccessories(user.uid)])
+      .then(([loadedSkins, loadedAccessories]) => {
+        if (isCancelled) return;
+        setSavedSkins(loadedSkins);
+        setSkinAccessories(loadedAccessories);
+        setAreSkinsLoaded(true);
+      })
+      .catch((error) => console.error("No se pudieron cargar las skins o los accesorios", error));
     return () => { isCancelled = true; };
   }, [user.uid]);
+  // Las plantillas de token con skin se recalculan con los totales actuales de la skin (por si la skin o sus
+  // accesorios cambiaron despues de guardar el token). Solo cuando ya se han cargado skins y accesorios,
+  // para no quitarles la skin mientras cargan. Solo se tocan las estadisticas que modifica la skin.
+  useEffect(() => {
+    if (!areSkinsLoaded || !isUserLibraryReady) return;
+    setTokens((previous) => {
+      let changed = false;
+      const next = previous.map((token) => {
+        if (!token.skinId && !token.skinModifiers) return token;
+        const skin = savedSkins.find((item) => item.id === token.skinId);
+        const recalculated = applyFormToToken(token, tokenToForm(token), skin ? getLiveSkinStats(skin, skinAccessories) : null);
+        if (!recalculated) return token;
+        const skinFields = {
+          baseArmor: recalculated.baseArmor,
+          currentArmor: recalculated.currentArmor,
+          damage: recalculated.damage,
+          aim: recalculated.aim,
+          speed: recalculated.speed,
+          skinModifiers: recalculated.skinModifiers,
+          skinId: skin ? token.skinId : null,
+        };
+        const isSame = (Object.keys(skinFields) as (keyof typeof skinFields)[]).every(
+          (key) => JSON.stringify(token[key] ?? null) === JSON.stringify(skinFields[key] ?? null),
+        );
+        if (isSame) return token;
+        changed = true;
+        return { ...token, ...skinFields };
+      });
+      return changed ? next : previous;
+    });
+  }, [areSkinsLoaded, isUserLibraryReady, savedSkins, skinAccessories]);
   useEffect(() => {
     if (appScreen !== "game") return;
 
@@ -2406,8 +2454,14 @@ export default function App({ user }: AppProps) {
     setStatus("Época asignada al equipo");
   }
 
+  // Totales actuales de la skin elegida (calculados con los accesorios, no los guardados en la skin).
+  function getSkinById(skinId: string) {
+    const skin = savedSkins.find((item) => item.id === skinId);
+    return skin ? getLiveSkinStats(skin, skinAccessories) : null;
+  }
+
   function createToken() {
-    const token = createTokenFromForm(tokenForm);
+    const token = createTokenFromForm(tokenForm, getSkinById(tokenForm.skinId));
     if (!token) {
       setStatus("Revisa los datos del token");
       return;
@@ -2534,7 +2588,7 @@ export default function App({ user }: AppProps) {
   function saveEditedToken() {
     if (!editingToken) return;
 
-    const nextToken = applyFormToToken(editingToken.token, editForm);
+    const nextToken = applyFormToToken(editingToken.token, editForm, getSkinById(editForm.skinId));
     if (!nextToken) {
       setStatus("Revisa los datos del token");
       return;
@@ -2748,7 +2802,17 @@ export default function App({ user }: AppProps) {
     rulerCursorPosition ?? (rulerEnd ? getCellCenter(rulerEnd, grid) : null);
 
   if (appScreen === "skins") {
-    return <SkinCreator l={l} userId={user.uid} savedSkins={savedSkins} onSavedSkinsChange={setSavedSkins} onBack={() => setAppScreen("home")} />;
+    return (
+      <SkinCreator
+        l={l}
+        userId={user.uid}
+        savedSkins={savedSkins}
+        onSavedSkinsChange={setSavedSkins}
+        accessories={skinAccessories}
+        onAccessoriesChange={setSkinAccessories}
+        onBack={() => setAppScreen("home")}
+      />
+    );
   }
 
   return (
@@ -2767,7 +2831,7 @@ export default function App({ user }: AppProps) {
               <button disabled={isLoadingBattles} onClick={() => void openBattleList()}>
                 {l("Cargar batalla")}
               </button>
-              <button onClick={() => setAppScreen("skins")}>
+              <button className="primary" onClick={() => setAppScreen("skins")}>
                 {l("Creador de skins")}
               </button>
               <button className={rightPanel === "tokens" ? "selected" : ""} onClick={() => setRightPanel("tokens")}>
@@ -2828,14 +2892,14 @@ export default function App({ user }: AppProps) {
                         <small>{formatTokenType(token.typeToken)}</small>
                       </span>
                       <span className="statLine">
-                        {token.currentLife}/{token.baseLife} {language === "es" ? "PV" : "HP"} · {token.currentArmor}/{token.baseArmor}{" "}
-                        {language === "es" ? "AR" : l("Armadura")}
+                        {l("Vida")}: {token.currentLife}/{token.baseLife} · {l("Armadura")}: {formatTokenArmor(token)}
                       </span>
                       <span className="statLine">
-                        {l("Daño")} {token.useDice ? `${token.diceCount}d${token.diceFaces}` : token.damage} · {l("Alcance")} {token.aim}
+                        {l("Daño")}: {formatTokenDamage(token)} · {l("Alcance")}: {formatWithSkin(token.aim, token.skinModifiers?.aim)} ·{" "}
+                    {l("Velocidad")}: {formatWithSkin(token.speed ?? 0, token.skinModifiers?.speed)}
                       </span>
                       <span className="statLine">
-                        {l("Puntería")} {token.accuracy ?? 100}%
+                        {l("Puntería")}: {token.accuracy ?? 100}%
                       </span>
                       <span className="statLine">{formatTokenNationEra(token, nations, l)}</span>
                       <button
@@ -3758,8 +3822,7 @@ export default function App({ user }: AppProps) {
                       <div>
                         <strong>{token.nameToken}</strong>
                         <small>
-                          {token.currentLife}/{token.baseLife} {language === "es" ? "PV" : "HP"} · {token.currentArmor}/{token.baseArmor}{" "}
-                          {language === "es" ? "AR" : l("Armadura")} ·{" "}
+                          {l("Vida")}: {token.currentLife}/{token.baseLife} · {l("Armadura")}: {formatTokenArmor(token)} ·{" "}
                           {formatTokenType(token.typeToken)}
                         </small>
                       </div>
@@ -3818,18 +3881,20 @@ export default function App({ user }: AppProps) {
                     <small>{formatTokenType(token.typeToken)}</small>
                   </span>
                   <span className="statLine">
-                    {token.currentLife}/{token.baseLife} {language === "es" ? "PV" : "HP"} · {token.currentArmor}/{token.baseArmor}{" "}
-                    {language === "es" ? "AR" : l("Armadura")}
+                    {l("Vida")}: {token.currentLife}/{token.baseLife} · {l("Armadura")}: {formatTokenArmor(token)}
                   </span>
                   <span className="statLine">
-                    {l("Daño")} {token.useDice ? `${token.diceCount}d${token.diceFaces}` : token.damage} · {l("Alcance")} {token.aim}
+                    {l("Daño")}: {formatTokenDamage(token)} · {l("Alcance")}: {formatWithSkin(token.aim, token.skinModifiers?.aim)} ·{" "}
+                    {l("Velocidad")}: {formatWithSkin(token.speed ?? 0, token.skinModifiers?.speed)}
                   </span>
                   <span className="statLine">
-                    {l("Puntería")} {token.accuracy ?? 100}%
+                    {l("Puntería")}: {token.accuracy ?? 100}%
                   </span>
                   <span className="statLine">{formatTokenNationEra(token, nations, l)}</span>
                   <button
                     className="libraryAction compact"
+                    // Sin esto el mousedown llega a la tarjeta, empieza el arrastre y la tarjeta deja de recibir el click.
+                    onMouseDown={(event) => event.stopPropagation()}
                     onClick={(event) => {
                       event.stopPropagation();
                       openTokenEditor({ token, scope: "template" });
@@ -4224,7 +4289,7 @@ export default function App({ user }: AppProps) {
               <button onClick={() => setTokenForm(randomTokenForm())}>{l("Aleatorio")}</button>
               <button onClick={() => setIsTokenCreatorOpen(false)}>{l("Cerrar")}</button>
             </div>
-            <TokenForm form={tokenForm} language={language} nations={nations} savedSkins={savedSkins} onChange={setTokenForm} />
+            <TokenForm form={tokenForm} language={language} nations={nations} savedSkins={savedSkins} skinAccessories={skinAccessories} onChange={setTokenForm} />
             <div className="buttonRow">
               <button className="primary" onClick={createToken}>
                 {l("Crear token")}
@@ -4394,8 +4459,7 @@ export default function App({ user }: AppProps) {
                     <div>
                       <strong>{token.nameToken}</strong>
                         <small>
-                        {token.currentLife}/{token.baseLife} {language === "es" ? "PV" : "HP"} · {token.currentArmor}/{token.baseArmor}{" "}
-                        {language === "es" ? "AR" : l("Armadura")} ·{" "}
+                        {l("Vida")}: {token.currentLife}/{token.baseLife} · {l("Armadura")}: {formatTokenArmor(token)} ·{" "}
                         {formatTokenType(token.typeToken)}
                       </small>
                     </div>
@@ -4565,8 +4629,7 @@ export default function App({ user }: AppProps) {
                     <div>
                       <strong>{token.nameToken}</strong>
                       <small>
-                        {token.currentLife}/{token.baseLife} {language === "es" ? "PV" : "HP"} · {token.currentArmor}/{token.baseArmor}{" "}
-                        {language === "es" ? "AR" : l("Armadura")} ·{" "}
+                        {l("Vida")}: {token.currentLife}/{token.baseLife} · {l("Armadura")}: {formatTokenArmor(token)} ·{" "}
                         {formatTokenType(token.typeToken)}
                       </small>
                     </div>
@@ -4639,7 +4702,7 @@ export default function App({ user }: AppProps) {
                   ? l("Editar token guardado")
                   : l("Editar token colocado")}
             </h2>
-            <TokenForm form={editForm} language={language} nations={nations} savedSkins={savedSkins} onChange={setEditForm} includeCurrentValues />
+            <TokenForm form={editForm} language={language} nations={nations} savedSkins={savedSkins} skinAccessories={skinAccessories} onChange={setEditForm} includeCurrentValues />
             <p className="warningText">
               {editingToken.scope === "template"
                 ? l("Los tokens colocados que no hayan sido editados dentro de una unidad se actualizarán con esta plantilla.")
@@ -4755,6 +4818,7 @@ function TokenForm({
   language,
   nations,
   savedSkins,
+  skinAccessories,
   onChange,
   includeCurrentValues = false,
 }: {
@@ -4762,6 +4826,7 @@ function TokenForm({
   language: Language;
   nations: NationData[];
   savedSkins: SavedSkinData[];
+  skinAccessories: SkinAccessoryData[];
   onChange: (form: TokenFormData) => void;
   includeCurrentValues?: boolean;
 }) {
@@ -4769,6 +4834,20 @@ function TokenForm({
   const selectedNation = nations.find((nation) => nation.id === form.nationId) ?? null;
   const [isSkinPickerOpen, setIsSkinPickerOpen] = useState(false);
   const selectedSkin = savedSkins.find((skin) => skin.id === form.skinId) ?? null;
+  // Vista previa de lo que la skin suma/resta a los valores base que hay escritos en el formulario.
+  const skinPreviewStats = selectedSkin
+    ? applySkinToBaseStats(
+        {
+          baseArmor: Number.parseInt(form.baseArmor, 10) || 0,
+          currentArmor: Number.parseInt(form.currentArmor || form.baseArmor, 10) || 0,
+          damage: Number.parseInt(form.damage, 10) || 0,
+          speed: Number.parseInt(form.speed, 10) || 0,
+          aim: Number.parseInt(form.aim, 10) || 0,
+          useDice: form.useDice === "true",
+        },
+        getLiveSkinStats(selectedSkin, skinAccessories),
+      )
+    : null;
 
   function update(field: keyof TokenFormData, value: string) {
     onChange({ ...form, [field]: value });
@@ -4866,6 +4945,10 @@ function TokenForm({
           {l("Alcance")}
           <input value={form.aim} inputMode="numeric" onChange={(event) => update("aim", event.target.value)} />
         </label>
+        <label>
+          {l("Velocidad")}
+          <input value={form.speed} inputMode="numeric" onChange={(event) => update("speed", event.target.value)} />
+        </label>
       </div>
       <label>
         {l("Puntería")}
@@ -4918,8 +5001,14 @@ function TokenForm({
       <div className="tokenFormSkinField">
         <strong>{l("Skin")}</strong>
         <div className="tokenFormSkinRow">
+          {selectedSkin && (
+            <SkinPreview className="tokenFormSkinPreview" looks={resolveSkinLooks(selectedSkin.entries, skinAccessories)} />
+          )}
           <span className="tokenFormSkinName">
             {selectedSkin ? selectedSkin.name : l("Sin skin")}
+            {selectedSkin && (
+              <small className="tokenFormSkinStats">{formatSkinStats(getLiveSkinStats(selectedSkin, skinAccessories), l)}</small>
+            )}
           </span>
           <button type="button" onClick={() => setIsSkinPickerOpen(true)}>
             {l("Elegir skin")}
@@ -4930,10 +5019,29 @@ function TokenForm({
             </button>
           )}
         </div>
-        {selectedSkin && (
-          <small className="tokenFormSkinStats">
-            {formatSkinStatsInline(selectedSkin, l)}
-          </small>
+        {skinPreviewStats && (
+          <div className="tokenFormSkinResult">
+            <small>{l("Con la skin, el token tendra")}:</small>
+            <span>
+              {l("Armadura")} {skinPreviewStats.baseArmor}
+              {formatSignedDelta(skinPreviewStats.skinModifiers?.baseArmor ?? 0)}
+            </span>
+            <span>
+              {l("Daño")}{" "}
+              {form.useDice === "true"
+                ? `${form.diceCount || 0}d${form.diceFaces || 0}${skinPreviewStats.skinModifiers?.damage ? `+${skinPreviewStats.skinModifiers.damage}` : ""}`
+                : skinPreviewStats.damage}
+              {form.useDice !== "true" && formatSignedDelta(skinPreviewStats.skinModifiers?.damage ?? 0)}
+            </span>
+            <span>
+              {l("Alcance")} {skinPreviewStats.aim}
+              {formatSignedDelta(skinPreviewStats.skinModifiers?.aim ?? 0)}
+            </span>
+            <span>
+              {l("Velocidad")} {skinPreviewStats.speed}
+              {formatSignedDelta(skinPreviewStats.skinModifiers?.speed ?? 0)}
+            </span>
+          </div>
         )}
       </div>
       {isSkinPickerOpen && (
@@ -4946,18 +5054,35 @@ function TokenForm({
             {savedSkins.length === 0 ? (
               <p className="emptyText">{l("No hay skins guardadas. Crea una en el creador de skins.")}</p>
             ) : (
-              <div className="skinPickerList">
-                {savedSkins.map((skin) => (
-                  <button
-                    key={skin.id}
-                    className={`skinPickerItem${skin.id === form.skinId ? " selected" : ""}`}
-                    onClick={() => selectSkin(skin.id)}
-                  >
-                    <strong>{skin.name}</strong>
-                    <small>{skin.entries.length} {l(skin.entries.length === 1 ? "accesorio" : "accesorios")}</small>
-                    <small>{formatSkinStatsInline(skin, l)}</small>
-                  </button>
-                ))}
+              <div className="skinPickerGrid">
+                {savedSkins.map((skin) => {
+                  const looks = resolveSkinLooks(skin.entries, skinAccessories);
+                  return (
+                    <button
+                      key={skin.id}
+                      type="button"
+                      className={`skinPickerItem${skin.id === form.skinId ? " selected" : ""}`}
+                      onClick={() => selectSkin(skin.id)}
+                    >
+                      <SkinPreview className="skinPickerPreview" looks={looks} alt={skin.name} />
+                      <strong>{skin.name}</strong>
+                      <small className="skinPickerStats">{formatSkinStats(getLiveSkinStats(skin, skinAccessories), l)}</small>
+                      <small>
+                        {skin.entries.length} {l(skin.entries.length === 1 ? "accesorio" : "accesorios")}
+                      </small>
+                      {looks.length > 0 && (
+                        <ul className="skinPickerAccessories">
+                          {looks.map(({ key, name, variantName }) => (
+                            <li key={key}>
+                              {name}
+                              {variantName && <span> · {variantName}</span>}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -4967,13 +5092,15 @@ function TokenForm({
   );
 }
 
-function formatSkinStatsInline(skin: SavedSkinData, l: (value: string) => string) {
-  const parts: string[] = [];
-  if (skin.totalArmorBonus) parts.push(`+${skin.totalArmorBonus} ${l("armadura")}`);
-  if (skin.totalArmorPenalty) parts.push(`-${skin.totalArmorPenalty} ${l("armadura")}`);
-  if (skin.totalSpeedBonus) parts.push(`+${skin.totalSpeedBonus} ${l("velocidad")}`);
-  if (skin.totalSpeedPenalty) parts.push(`-${skin.totalSpeedPenalty} ${l("velocidad")}`);
-  return parts.join(" · ") || l("Sin modificadores");
+// "28+9" si no ha perdido armadura; si la ha perdido, actual/maxima: "15/28+9".
+function formatTokenArmor(token: TokenData) {
+  const max = formatWithSkin(token.baseArmor, token.skinModifiers?.baseArmor);
+  return token.currentArmor === token.baseArmor ? max : `${token.currentArmor}/${max}`;
+}
+
+function formatSignedDelta(value: number) {
+  if (!value) return "";
+  return ` (${value > 0 ? "+" : ""}${value})`;
 }
 
 function setBrushHeight(grid: GridState, centerCell: Point, height: number, brushSize: number): GridState {
@@ -5323,7 +5450,7 @@ function rollAttackDamage(unit: UnitData, range: "melee" | "ranged") {
     const accuracy = clamp((token.accuracy ?? 100) * staminaMultiplier, 0, 100);
     const didHit = Math.random() * 100 < accuracy;
     const baseDamage = token.useDice
-      ? rollDice(token.diceCount, token.diceFaces)
+      ? rollDice(token.diceCount, token.diceFaces) + getTokenDiceBonus(token)
       : token.damage;
     const damage = range === "melee" && token.typeToken === "ARQUERO"
       ? baseDamage * RANGED_OUT_OF_AMMO_DAMAGE_MULTIPLIER
