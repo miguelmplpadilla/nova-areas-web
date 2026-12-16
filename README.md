@@ -4,10 +4,33 @@ Aplicación web de **wargame táctico por turnos** sobre un tablero de casillas.
 
 Cada usuario tiene su propia biblioteca (tokens, unidades, naciones, skins) y sus batallas guardadas en la nube con Firebase.
 
+## Capturas
+
+### Batalla
+Tablero con el mapa de fondo, niebla de guerra (solo se ve el entorno de las unidades del bando activo), panel de turno y acciones de la fase de movimiento.
+
+![Batalla en curso](docs/screenshots/Battle.png)
+
+### Creador de skins
+Partes del cuerpo a la izquierda, maniquí en el centro donde se colocan los accesorios y skins guardadas con sus modificadores de estadísticas.
+
+![Creador de skins](docs/screenshots/SkinCreator.png)
+
+### Menú de inicio y biblioteca de tokens
+Desde el menú se inicia o carga una batalla y se gestionan tokens, unidades y naciones.
+
+![Menú de inicio](docs/screenshots/MainMenu.png)
+
+### Inicio de sesión
+Acceso con email/contraseña o con Google (Firebase Auth).
+
+![Pantalla de inicio de sesión](docs/screenshots/login.png)
+
 ---
 
 ## Índice
 
+- [Capturas](#capturas)
 - [Stack tecnológico](#stack-tecnológico)
 - [Puesta en marcha](#puesta-en-marcha)
 - [Estructura del proyecto](#estructura-del-proyecto)
