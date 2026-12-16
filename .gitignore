@@ -1,0 +1,24 @@
+# Dependencias
+node_modules/
+
+# Build
+dist/
+*.tsbuildinfo
+
+# Variables de entorno (NUNCA subir claves)
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+
+# Firebase (caché local de deploy)
+.firebase/
+
+# IDE / herramientas locales
+.idea/
+.vscode/
+.claude/settings.local.json
+.DS_Store
